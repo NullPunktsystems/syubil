@@ -26,6 +26,9 @@ var (
 
 // RatInt returns an exact rational equal to n.
 func RatInt(n int64) Rat {
+	if n == math.MinInt64 {
+		return Rat{big: new(big.Rat).SetInt64(n)}
+	}
 	return Rat{num: n, den: 1}
 }
 
@@ -325,6 +328,12 @@ func abs64(x int64) int64 {
 }
 
 func gcd64(a, b int64) int64 {
+	if a < 0 {
+		a = -a
+	}
+	if b < 0 {
+		b = -b
+	}
 	for b != 0 {
 		a, b = b, a%b
 	}

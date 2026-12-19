@@ -75,6 +75,11 @@ func checkPanicProne(fset *token.FileSet, pkgName, fnName string, fd *ast.FuncDe
 						nilMaps[name.Name] = name.Pos()
 					}
 				}
+				if len(vs.Names) == 2 && len(vs.Values) == 1 {
+					if ta, ok := vs.Values[0].(*ast.TypeAssertExpr); ok {
+						checkedAsserts[ta] = true
+					}
+				}
 			}
 		}
 		return true

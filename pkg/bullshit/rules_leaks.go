@@ -29,8 +29,60 @@ type trackedTicker struct {
 func checkResourceLeaks(fset *token.FileSet, pkgName, fnName string, fd *ast.FuncDecl) []report.Finding {
 	var findings []report.Finding
 
-	cancels := make(map[string]*trackedCancel)
-	tickers := make(map[string]*trackedTicker)
+	namedReturns := make(map[string]bool)
+	if fd.Type != nil && fd.Type.Results != nil {
+		for _, field := range fd.Type.Results.List {
+			for _, name := range field.Names {
+				if name.Name != "" && name.Name != "_" {
+					namedReturns[name.Name] = true
+				}
+			}
+		}
+	}
+
+	var cancels []*trackedCancel
+	var tickers []*trackedTicker
+
+	// Helper: resolve an identifier use at usePos to the most recent tracked
+	// declaration of that name preceding usePos (handles shadowed variables).
+	markCancelUsed := func(name string, usePos token.Pos) {
+		var best *trackedCancel
+		for _, tc := range cancels {
+			if tc.name == name && tc.pos < usePos {
+				if best == nil || tc.pos > best.pos {
+					best = tc
+				}
+			}
+		}
+		if best != nil {
+			best.used = true
+		}
+	}
+	markTickerStopped := func(name string, usePos token.Pos) {
+		var best *trackedTicker
+		for _, tt := range tickers {
+			if tt.name == name && tt.pos < usePos {
+				if best == nil || tt.pos > best.pos {
+					best = tt
+				}
+			}
+		}
+		if best != nil {
+			best.stopped = true
+		}
+	}
+	markExprEscaped := func(e ast.Expr) {
+		if e == nil {
+			return
+		}
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				markCancelUsed(id.Name, id.Pos())
+				markTickerStopped(id.Name, id.Pos())
+			}
+			return true
+		})
+	}
 
 	// Pass 1: locate context.With* and time.NewTicker allocations, plus unbounded goroutines.
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
@@ -53,7 +105,7 @@ func checkResourceLeaks(fset *token.FileSet, pkgName, fnName string, fd *ast.Fun
 						"bind cancel and call `defer cancel()`",
 					))
 				} else if cName != "" {
-					cancels[cName] = &trackedCancel{name: cName, pos: node.Pos()}
+					cancels = append(cancels, &trackedCancel{name: cName, pos: node.Pos()})
 				}
 			}
 			if isSelectorCall(ce, "time", "NewTicker") && len(node.Lhs) >= 1 {
@@ -66,7 +118,7 @@ func checkResourceLeaks(fset *token.FileSet, pkgName, fnName string, fd *ast.Fun
 						"bind ticker and call `defer ticker.Stop()`",
 					))
 				} else if tName != "" {
-					tickers[tName] = &trackedTicker{name: tName, pos: node.Pos()}
+					tickers = append(tickers, &trackedTicker{name: tName, pos: node.Pos()})
 				}
 			}
 
@@ -97,44 +149,43 @@ func checkResourceLeaks(fset *token.FileSet, pkgName, fnName string, fd *ast.Fun
 		case *ast.CallExpr:
 			// Direct call cancel() or passed as argument foo(cancel).
 			if id, ok := node.Fun.(*ast.Ident); ok {
-				if tc, exists := cancels[id.Name]; exists {
-					tc.used = true
-				}
+				markCancelUsed(id.Name, id.Pos())
 			}
 			// Method call t.Stop().
 			if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Stop" {
 				if id, ok := sel.X.(*ast.Ident); ok {
-					if tt, exists := tickers[id.Name]; exists {
-						tt.stopped = true
-					}
+					markTickerStopped(id.Name, id.Pos())
 				}
 			}
 			for _, arg := range node.Args {
 				if id, ok := arg.(*ast.Ident); ok {
-					if tc, exists := cancels[id.Name]; exists {
-						tc.used = true
-					}
-					if tt, exists := tickers[id.Name]; exists {
-						tt.stopped = true
-					}
+					markCancelUsed(id.Name, id.Pos())
+					markTickerStopped(id.Name, id.Pos())
 				}
 			}
 		case *ast.ReturnStmt:
+			if len(node.Results) == 0 && len(namedReturns) > 0 {
+				// Naked return: named return variables escape to caller.
+				for name := range namedReturns {
+					markCancelUsed(name, node.Pos())
+					markTickerStopped(name, node.Pos())
+				}
+			}
 			for _, res := range node.Results {
-				markIdentEscaped(res, cancels, tickers)
+				markExprEscaped(res)
 			}
 		case *ast.AssignStmt:
 			// Stored into struct field or slice/map element: s.cancel = cancel, s.ticker = t.
 			for i, lhs := range node.Lhs {
 				if _, isSel := lhs.(*ast.SelectorExpr); isSel && i < len(node.Rhs) {
-					markIdentEscaped(node.Rhs[i], cancels, tickers)
+					markExprEscaped(node.Rhs[i])
 				}
 				if _, isIdx := lhs.(*ast.IndexExpr); isIdx && i < len(node.Rhs) {
-					markIdentEscaped(node.Rhs[i], cancels, tickers)
+					markExprEscaped(node.Rhs[i])
 				}
 			}
 		case *ast.KeyValueExpr:
-			markIdentEscaped(node.Value, cancels, tickers)
+			markExprEscaped(node.Value)
 		}
 		return true
 	})
@@ -177,23 +228,6 @@ func isContextWithCancelCall(ce *ast.CallExpr) bool {
 		return true
 	}
 	return false
-}
-
-func markIdentEscaped(e ast.Expr, cancels map[string]*trackedCancel, tickers map[string]*trackedTicker) {
-	if e == nil {
-		return
-	}
-	ast.Inspect(e, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok {
-			if tc, exists := cancels[id.Name]; exists {
-				tc.used = true
-			}
-			if tt, exists := tickers[id.Name]; exists {
-				tt.stopped = true
-			}
-		}
-		return true
-	})
 }
 
 func hasUnboundedInfiniteLoop(body *ast.BlockStmt) bool {
@@ -239,7 +273,10 @@ func hasGoroutineExitMechanism(body *ast.BlockStmt) bool {
 //   - time.Sleep(...) calls
 //   - absolute wall-clock duration comparisons (time.Since(...) < 20*time.Millisecond)
 func checkFlakyWallClock(fset *token.FileSet, pkgName, fnName string, fd *ast.FuncDecl) []report.Finding {
-	if !strings.HasPrefix(fd.Name.Name, "Test") {
+	if strings.HasPrefix(fd.Name.Name, "Benchmark") {
+		return nil
+	}
+	if !strings.HasPrefix(fd.Name.Name, "Test") && !takesTestingT(fd) {
 		return nil
 	}
 	var findings []report.Finding
@@ -280,6 +317,26 @@ func checkFlakyWallClock(fset *token.FileSet, pkgName, fnName string, fd *ast.Fu
 		return true
 	})
 	return findings
+}
+
+func takesTestingT(fd *ast.FuncDecl) bool {
+	if fd.Type == nil || fd.Type.Params == nil {
+		return false
+	}
+	for _, field := range fd.Type.Params.List {
+		t := field.Type
+		if star, ok := t.(*ast.StarExpr); ok {
+			t = star.X
+		}
+		if sel, ok := t.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok && id.Name == "testing" {
+				if sel.Sel.Name == "T" || sel.Sel.Name == "TB" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func isComparisonOp(op token.Token) bool {

@@ -115,14 +115,22 @@ func (a IntInterval) Widen(b IntInterval) IntInterval {
 		return a
 	}
 	lo := a.Min
+	widenedLo := false
 	if b.Min < a.Min {
 		lo = math.MinInt64
+		widenedLo = true
 	}
 	hi := a.Max
+	widenedHi := false
 	if b.Max > a.Max {
 		hi = math.MaxInt64
+		widenedHi = true
 	}
-	return IntInterval{Min: lo, Max: hi, ExclZero: a.ExcludesZero() && b.ExcludesZero()}
+	exclZero := a.ExcludesZero() && b.ExcludesZero()
+	if (widenedLo && hi >= 0) || (widenedHi && lo <= 0) {
+		exclZero = false
+	}
+	return IntInterval{Min: lo, Max: hi, ExclZero: exclZero}
 }
 
 func safeAdd64(a, b int64) (int64, bool) {
@@ -161,7 +169,7 @@ func (i IntInterval) Neg() IntInterval {
 	if i.Min == math.MinInt64 {
 		return IntTop()
 	}
-	return IntInterval{Min: -i.Max, Max: -i.Min}
+	return IntInterval{Min: -i.Max, Max: -i.Min, ExclZero: i.ExclZero}
 }
 
 // Add computes overflow-safe a + b.

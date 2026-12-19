@@ -214,14 +214,21 @@ func (a FloatInterval) Widen(b FloatInterval) FloatInterval {
 		res.Min, res.Max = a.Min, a.Max
 	default:
 		res.Min = a.Min
+		widenedLo := false
 		if b.Min < a.Min {
 			res.Min = -math.MaxFloat64
 			res.MayNegInf = true
+			widenedLo = true
 		}
 		res.Max = a.Max
+		widenedHi := false
 		if b.Max > a.Max {
 			res.Max = math.MaxFloat64
 			res.MayPosInf = true
+			widenedHi = true
+		}
+		if (widenedLo && res.Max >= 0) || (widenedHi && res.Min <= 0) {
+			res.ExclZero = false
 		}
 	}
 	return res
@@ -279,6 +286,7 @@ func addBound(res *FloatInterval, lo, hi float64) {
 func (f FloatInterval) Neg() FloatInterval {
 	res := FloatInterval{
 		Empty:     f.Empty,
+		ExclZero:  f.ExclZero,
 		MayNaN:    f.MayNaN,
 		MayPosInf: f.MayNegInf,
 		MayNegInf: f.MayPosInf,
@@ -297,6 +305,7 @@ func (f FloatInterval) Abs() FloatInterval {
 	}
 	res := FloatInterval{
 		Empty:     f.Empty,
+		ExclZero:  f.ExclZero,
 		MayNaN:    f.MayNaN,
 		MayPosInf: f.MayPosInf || f.MayNegInf,
 	}
@@ -455,9 +464,31 @@ func (a FloatInterval) Div(b FloatInterval) FloatInterval {
 				hi = roundUp(hi)
 			}
 			addBound(&res, lo, hi)
+		} else if b.Min == 0 && b.Max == 0 {
+			// b is strictly {0}: handled by MayNaN / MayPosInf / MayNegInf above.
+		} else if a.Min == 0 && a.Max == 0 {
+			// 0 / nonzero finite b == 0.
+			addBound(&res, 0, 0)
 		} else {
-			// b straddles 0: quotient can span all finite floats as well as +/-Inf.
+			// b straddles or touches 0 (even if ExclZero is true): tiny non-zero
+			// values near 0 can yield any finite float AND overflow to +/-Inf.
 			addBound(&res, -math.MaxFloat64, math.MaxFloat64)
+			if b.Max > 0 {
+				if a.Max > 0 {
+					res.MayPosInf = true
+				}
+				if a.Min < 0 {
+					res.MayNegInf = true
+				}
+			}
+			if b.Min < 0 {
+				if a.Max > 0 {
+					res.MayNegInf = true
+				}
+				if a.Min < 0 {
+					res.MayPosInf = true
+				}
+			}
 		}
 	}
 	return res
@@ -474,7 +505,15 @@ func (f FloatInterval) Sqrt() FloatInterval {
 	}
 	if !f.Empty && f.Max >= 0 {
 		lo := math.Max(0, f.Min)
-		addBound(&res, math.Sqrt(lo), roundUp(math.Sqrt(f.Max)))
+		loSqrt := math.Sqrt(lo)
+		hiSqrt := math.Sqrt(f.Max)
+		if f.Min != f.Max {
+			if lo > 0 {
+				loSqrt = math.Max(0, roundDown(loSqrt))
+			}
+			hiSqrt = roundUp(hiSqrt)
+		}
+		addBound(&res, loSqrt, hiSqrt)
 	}
 	return res
 }
@@ -567,7 +606,7 @@ func RefineFloatLT(a, b FloatInterval) (FloatInterval, FloatInterval) {
 		} else if a.Max > b.Max {
 			a.Max = b.Max
 		}
-		if b.Max == 0 && b.Min == 0 && !a.Empty {
+		if b.Max <= 0 && !a.Empty {
 			a.ExclZero = true
 			if a.Max >= 0 {
 				a.Max = -math.SmallestNonzeroFloat64
@@ -580,7 +619,7 @@ func RefineFloatLT(a, b FloatInterval) (FloatInterval, FloatInterval) {
 		} else if b.Min < a.Min {
 			b.Min = a.Min
 		}
-		if a.Min == 0 && a.Max == 0 && !b.Empty {
+		if a.Min >= 0 && !b.Empty {
 			b.ExclZero = true
 			if b.Min <= 0 {
 				b.Min = math.SmallestNonzeroFloat64
@@ -640,7 +679,7 @@ func (f FloatInterval) PickWitness() string {
 	if f.Empty {
 		return "0"
 	}
-	if f.Min <= 0 && f.Max >= 0 {
+	if !f.ExclZero && f.Min <= 0 && f.Max >= 0 {
 		return "0"
 	}
 	if f.Min > 0 {

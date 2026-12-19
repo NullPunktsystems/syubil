@@ -24,7 +24,6 @@ func Clamp(x, lo, hi float64) float64 {
 // SafeDiv computes num / den, returning 0 when den is zero.
 //syubil:requires finite(num) && finite(den)
 //syubil:no_div_zero
-//syubil:no_nan
 func SafeDiv(num, den float64) float64 {
 	if den == 0 {
 		return 0

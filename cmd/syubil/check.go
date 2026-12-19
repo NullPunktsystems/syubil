@@ -14,11 +14,13 @@ import (
 
 	"github.com/NullPunktsystems/syubil/pkg/bullshit"
 	"github.com/NullPunktsystems/syubil/pkg/cache"
+	"github.com/NullPunktsystems/syubil/pkg/concurrency"
 	"github.com/NullPunktsystems/syubil/pkg/config"
 	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/lockcheck"
 	"github.com/NullPunktsystems/syubil/pkg/prover"
 	"github.com/NullPunktsystems/syubil/pkg/report"
+	"github.com/NullPunktsystems/syubil/pkg/security"
 	"github.com/NullPunktsystems/syubil/pkg/workspace"
 )
 
@@ -34,6 +36,8 @@ type checkFlags struct {
 	jsonOut      bool
 	sarifOut     bool
 	ghaOut       bool
+	junitOut     bool
+	summaryOut   bool
 	verbose      bool
 	includeTests bool
 	workers      int
@@ -43,7 +47,7 @@ type checkFlags struct {
 
 func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
 	fs.StringVar(&cf.configPath, "config", "", "path to syubil.toml configuration file")
-	fs.StringVar(&cf.profile, "profile", "", "verification profile: strict|balanced|fast|ci")
+	fs.StringVar(&cf.profile, "profile", "", "verification profile: strict|balanced|fast|ci|security")
 	fs.StringVar(&cf.enableRules, "enable", "", "comma-separated rule IDs to enable (e.g. SYUBIL001,SYUBIL006)")
 	fs.StringVar(&cf.disableRules, "disable", "", "comma-separated rule IDs to disable")
 	fs.StringVar(&cf.excludeGlobs, "exclude", "", "comma-separated exclude path globs")
@@ -53,6 +57,8 @@ func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
 	fs.BoolVar(&cf.jsonOut, "json", false, "emit deterministic JSON report")
 	fs.BoolVar(&cf.sarifOut, "sarif", false, "emit GitHub Code Scanning SARIF 2.1.0 report")
 	fs.BoolVar(&cf.ghaOut, "github-actions", false, "emit GitHub Actions workflow annotations")
+	fs.BoolVar(&cf.junitOut, "junit", false, "emit JUnit XML report")
+	fs.BoolVar(&cf.summaryOut, "summary", false, "emit per-rule ASCII summary table")
 	fs.BoolVar(&cf.verbose, "v", false, "show proved checks in terminal output")
 	fs.BoolVar(&cf.includeTests, "include-tests", false, "include *_test.go files in analysis")
 	fs.IntVar(&cf.workers, "workers", 0, "number of parallel workers (0 = auto)")
@@ -113,6 +119,22 @@ func runCheck(args []string) int {
 	case cf.ghaOut:
 		if err := report.WriteGitHubActions(os.Stdout, rep, wd); err != nil {
 			fmt.Fprintf(os.Stderr, "syubil check: github-actions: %v\n", err)
+			return 2
+		}
+	case cf.junitOut:
+		if err := report.WriteJUnit(os.Stdout, rep, report.JUnitOptions{
+			SuiteName:     "syubil-check",
+			BaseDir:       wd,
+			FailOnWarning: strings.EqualFold(cfg.FailOn, "warning"),
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "syubil check: junit: %v\n", err)
+			return 2
+		}
+	case cf.summaryOut:
+		if err := report.WriteSummaryTable(os.Stdout, rep, report.SummaryTableOptions{
+			IncludeProved: cf.verbose,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "syubil check: summary: %v\n", err)
 			return 2
 		}
 	default:
@@ -304,6 +326,8 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 	}
 
 	bOpts := bullshitOptionsFromConfig(cfg)
+	secOpts := securityOptionsFromConfig(cfg)
+	concOpts := concurrencyOptionsFromConfig(cfg)
 	type pkgOutcome struct {
 		funcs    int
 		findings []report.Finding
@@ -327,7 +351,7 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 			defer wg.Done()
 			for idx := range jobs {
 				pkg := ws.Packages[idx]
-				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, store, cfgHash)
+				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, secOpts, concOpts, store, cfgHash)
 			}
 		}()
 	}
@@ -359,6 +383,8 @@ func checkOnePackage(
 	wd string,
 	cfg *config.Config,
 	bOpts bullshit.Options,
+	secOpts security.Options,
+	concOpts concurrency.Options,
 	store *cache.Store,
 	cfgHash string,
 ) struct {
@@ -378,7 +404,7 @@ func checkOnePackage(
 				fileBytes[filepath.Base(p)] = data
 			}
 		}
-		cacheKey = cache.KeyForPackage(fileBytes, "v0.2-check:"+cfgHash)
+		cacheKey = cache.KeyForPackage(fileBytes, "v0.3-check:"+cfgHash)
 		var cached cachedPkgResult
 		if store.Get(cacheKey, &cached) {
 			return struct {
@@ -482,18 +508,27 @@ func checkOnePackage(
 	allAST = append(allAST, pkg.TestSyntax...)
 	if len(allAST) > 0 {
 		for _, f := range bullshit.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, bOpts) {
-			rel := relToWD(f.File, wd)
-			if cfg.IsExcluded(rel) || !cfg.RuleEnabled(f.RuleID, rel) {
-				continue
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
 			}
-			sev := mapSeverity(cfg.RuleSeverity(f.RuleID, rel))
-			f.Severity = sev
-			if sev == report.SeverityError {
-				f.Status = report.StatusFailed
-			} else {
-				f.Status = report.StatusWarning
+		}
+	}
+
+	// 5. Static security provers (SYUBIL012..SYUBIL016).
+	if len(allAST) > 0 {
+		for _, f := range security.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, secOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
 			}
-			findings = append(findings, f)
+		}
+	}
+
+	// 6. Static concurrency provers (SYUBIL017..SYUBIL020).
+	if len(allAST) > 0 {
+		for _, f := range concurrency.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, concOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
 		}
 	}
 
@@ -518,6 +553,21 @@ func checkOnePackage(
 	}{funcs: funcCount, findings: findings}
 }
 
+func applyRuleConfig(f report.Finding, wd string, cfg *config.Config) (report.Finding, bool) {
+	rel := relToWD(f.File, wd)
+	if cfg.IsExcluded(rel) || !cfg.RuleEnabled(f.RuleID, rel) {
+		return f, false
+	}
+	sev := mapSeverity(cfg.RuleSeverity(f.RuleID, rel))
+	f.Severity = sev
+	if sev == report.SeverityError {
+		f.Status = report.StatusFailed
+	} else {
+		f.Status = report.StatusWarning
+	}
+	return f, true
+}
+
 func bullshitOptionsFromConfig(cfg *config.Config) bullshit.Options {
 	enabled := make(map[string]bool)
 	disabled := make(map[string]bool)
@@ -529,6 +579,32 @@ func bullshitOptionsFromConfig(cfg *config.Config) bullshit.Options {
 		}
 	}
 	return bullshit.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func securityOptionsFromConfig(cfg *config.Config) security.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range security.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return security.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func concurrencyOptionsFromConfig(cfg *config.Config) concurrency.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range concurrency.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return concurrency.Options{Enabled: enabled, Disabled: disabled}
 }
 
 func mapSeverity(s string) report.Severity {

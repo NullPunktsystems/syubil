@@ -207,11 +207,22 @@ func AssumeContractExpr(st *domain.State, expr contract.Expr, positive bool) {
 				}
 			}
 		case contract.TokLT, contract.TokLE, contract.TokGT, contract.TokGE, contract.TokEQ, contract.TokNE:
-			op := e.Op
 			if !positive {
-				op = invertCmp(op)
+				// IEEE-754 soundness: !(x < y) is true when x or y is NaN!
+				// Only invert to x >= y when both sides are integers or provably non-NaN.
+				_, lIsInt := evalContractInt(st, e.Left)
+				_, rIsInt := evalContractInt(st, e.Right)
+				if !(lIsInt && rIsInt) && e.Op != contract.TokEQ && e.Op != contract.TokNE {
+					lf := evalContractFloat(st, e.Left)
+					rf := evalContractFloat(st, e.Right)
+					if lf.MayNaN || rf.MayNaN {
+						return
+					}
+				}
+				assumeComparison(st, invertCmp(e.Op), e.Left, e.Right)
+				return
 			}
-			assumeComparison(st, op, e.Left, e.Right)
+			assumeComparison(st, e.Op, e.Left, e.Right)
 		}
 	}
 }

@@ -31,20 +31,28 @@ type deferredUnlock struct {
 
 type lockState struct {
 	held       map[string]heldLock
+	deferred   map[string]deferredUnlock
 	terminated bool
 }
 
 func newLockState() lockState {
-	return lockState{held: make(map[string]heldLock)}
+	return lockState{
+		held:     make(map[string]heldLock),
+		deferred: make(map[string]deferredUnlock),
+	}
 }
 
 func (s lockState) clone() lockState {
 	c := lockState{
 		held:       make(map[string]heldLock, len(s.held)),
+		deferred:   make(map[string]deferredUnlock, len(s.deferred)),
 		terminated: s.terminated,
 	}
 	for k, v := range s.held {
 		c.held[k] = v
+	}
+	for k, v := range s.deferred {
+		c.deferred[k] = v
 	}
 	return c
 }
@@ -64,6 +72,12 @@ func mergeStates(a, b lockState) lockState {
 	for k, v := range b.held {
 		if _, exists := out.held[k]; !exists {
 			out.held[k] = v
+		}
+	}
+	// A defer is guaranteed to run at function exit only if registered on BOTH branches.
+	for k, va := range a.deferred {
+		if _, ok := b.deferred[k]; ok {
+			out.deferred[k] = va
 		}
 	}
 	return out
@@ -276,7 +290,6 @@ type funcCtx struct {
 	recvType   string
 	localTypes map[string]string // varName -> structTypeName
 	localMutex map[string]bool   // localVarName -> isRW
-	deferred   map[string]deferredUnlock
 }
 
 func (pa *pkgAnalyzer) analyzeFuncDecl(fd *ast.FuncDecl) {
@@ -300,7 +313,6 @@ func (pa *pkgAnalyzer) analyzeFuncDecl(fd *ast.FuncDecl) {
 		recvType:   recvType,
 		localTypes: make(map[string]string),
 		localMutex: make(map[string]bool),
-		deferred:   make(map[string]deferredUnlock),
 	}
 	if recvName != "" && recvType != "" {
 		ctx.localTypes[recvName] = recvType
@@ -388,8 +400,13 @@ func (ctx *funcCtx) walkStmt(stmt ast.Stmt, st lockState) lockState {
 		return st
 
 	case *ast.AssignStmt:
-		for _, rhs := range s.Rhs {
+		for i, rhs := range s.Rhs {
 			st = ctx.walkCallOrExpr(rhs, st, false)
+			if i < len(s.Lhs) {
+				if id, ok := s.Lhs[i].(*ast.Ident); ok && id.Name != "_" {
+					ctx.recordLocalAssignType(id.Name, rhs)
+				}
+			}
 		}
 		return st
 
@@ -561,28 +578,49 @@ func (ctx *funcCtx) handleTryLockCond(cond ast.Expr, st lockState) (thenSt, else
 	return acquired, notAcquired, true
 }
 
+func (ctx *funcCtx) recordLocalAssignType(name string, rhs ast.Expr) {
+	e := rhs
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = u.X
+	}
+	if cl, ok := e.(*ast.CompositeLit); ok {
+		if isM, isRW := isSyncMutexTypeExpr(cl.Type); isM {
+			ctx.localMutex[name] = isRW
+		} else if tn := baseTypeName(cl.Type); tn != "" {
+			ctx.localTypes[name] = tn
+		}
+	}
+}
+
 func (ctx *funcCtx) walkDefer(ds *ast.DeferStmt, st lockState) lockState {
 	if lockID, op, ok := ctx.resolveMutexOp(ds.Call); ok {
 		pos := ctx.pa.fset.Position(ds.Pos())
 		switch op {
 		case "Unlock":
-			ctx.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeWrite, file: pos.Filename, line: pos.Line}
+			st.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeWrite, file: pos.Filename, line: pos.Line}
 			return st
 		case "RUnlock":
-			ctx.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeRead, file: pos.Filename, line: pos.Line}
+			st.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeRead, file: pos.Filename, line: pos.Line}
 			return st
 		}
 	}
-	if fl, ok := ds.Call.Fun.(*ast.FuncLit); ok {
-		// Inspect deferred closure for `defer func() { mu.Unlock() }()`.
+	if fl, ok := ds.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
+		// Inspect deferred closure for `defer func() { mu.Unlock() }()` without
+		// descending into nested closures (e.g. `go func() { other.Unlock() }()`).
 		ast.Inspect(fl.Body, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if _, isNested := n.(*ast.FuncLit); isNested {
+				return false
+			}
 			if ce, ok := n.(*ast.CallExpr); ok {
 				if lockID, op, ok := ctx.resolveMutexOp(ce); ok {
 					pos := ctx.pa.fset.Position(ce.Pos())
 					if op == "Unlock" {
-						ctx.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeWrite, file: pos.Filename, line: pos.Line}
+						st.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeWrite, file: pos.Filename, line: pos.Line}
 					} else if op == "RUnlock" {
-						ctx.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeRead, file: pos.Filename, line: pos.Line}
+						st.deferred[lockID.Key] = deferredUnlock{lock: lockID, mode: ModeRead, file: pos.Filename, line: pos.Line}
 					}
 				}
 			}
@@ -598,11 +636,18 @@ func (ctx *funcCtx) walkClosure(fl *ast.FuncLit, initSt lockState, isAsync bool)
 		summary:    ctx.summary,
 		recvName:   ctx.recvName,
 		recvType:   ctx.recvType,
-		localTypes: ctx.localTypes,
-		localMutex: ctx.localMutex,
-		deferred:   make(map[string]deferredUnlock),
+		localTypes: make(map[string]string, len(ctx.localTypes)),
+		localMutex: make(map[string]bool, len(ctx.localMutex)),
 	}
-	out := sub.walkBlock(fl.Body, initSt)
+	for k, v := range ctx.localTypes {
+		sub.localTypes[k] = v
+	}
+	for k, v := range ctx.localMutex {
+		sub.localMutex[k] = v
+	}
+	closureInit := initSt.clone()
+	closureInit.deferred = make(map[string]deferredUnlock)
+	out := sub.walkBlock(fl.Body, closureInit)
 	if !out.terminated {
 		if isAsync {
 			sub.checkExitLeaks(out, fl.Body.Rbrace)
@@ -612,7 +657,7 @@ func (ctx *funcCtx) walkClosure(fl *ast.FuncLit, initSt lockState, isAsync bool)
 				if _, existedBefore := initSt.held[k]; existedBefore {
 					continue
 				}
-				if _, hasDef := sub.deferred[k]; !hasDef {
+				if _, hasDef := out.deferred[k]; !hasDef {
 					pos := ctx.pa.fset.Position(fl.Body.Rbrace)
 					ctx.pa.findings = append(ctx.pa.findings, Finding{
 						Kind:     KindLeakedLock,
@@ -637,6 +682,11 @@ func (ctx *funcCtx) walkCallOrExpr(expr ast.Expr, st lockState, _ bool) lockStat
 	case *ast.CallExpr:
 		// Evaluate arguments first.
 		for _, arg := range e.Args {
+			if fl, ok := arg.(*ast.FuncLit); ok && fl.Body != nil {
+				// Synchronous callback such as `once.Do(func() { ... })`.
+				ctx.walkClosure(fl, st.clone(), false)
+				continue
+			}
 			st = ctx.walkCallOrExpr(arg, st, false)
 		}
 		// Immediately-invoked closure: func() { ... }().
@@ -765,7 +815,7 @@ func (ctx *funcCtx) checkExitLeaks(st lockState, exitPos token.Pos) {
 	sort.Strings(keys)
 	for _, k := range keys {
 		h := st.held[k]
-		if def, ok := ctx.deferred[k]; ok {
+		if def, ok := st.deferred[k]; ok {
 			if def.mode != h.mode {
 				ctx.pa.findings = append(ctx.pa.findings, Finding{
 					Kind:     KindMismatchedUnlock,

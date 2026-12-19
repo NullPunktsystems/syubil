@@ -27,6 +27,23 @@ var AllRuleIDs = []string{
 	"SYUBIL009", // Integer overflow / unbounded allocation / zip-bomb
 	"SYUBIL010", // Panic-prone unchecked assertion / nil-map write / ignored close
 	"SYUBIL011", // Static //syubil:no_alloc violation
+	"SYUBIL012", // Path traversal & Lstat->Open TOCTOU
+	"SYUBIL013", // Command / SQL / HTML injection
+	"SYUBIL014", // Weak crypto & timing leaks
+	"SYUBIL015", // Network / HTTP DoS traps (missing timeouts)
+	"SYUBIL016", // Hardcoded secrets / private keys / high-entropy keys
+	"SYUBIL017", // Static data-race detector (unsynchronized shared state)
+	"SYUBIL018", // WaitGroup & channel misuse (wg.Add in goroutine, deadlock, double close)
+	"SYUBIL019", // Copy-of-lock by value & defer Unlock in loop
+	"SYUBIL020", // Resource / timer leaks (time.After in loop, unclosed handles)
+}
+
+// TestConfig configures `syubil test` execution behavior.
+type TestConfig struct {
+	Race           bool `json:"race"`
+	Repeat         int  `json:"repeat"`
+	Proptest       bool `json:"proptest"`
+	FailFastStatic bool `json:"fail_fast_static"`
 }
 
 // RuleConfig configures a single rule's enablement and severity.
@@ -55,6 +72,7 @@ type Config struct {
 	Exclude      []string              `json:"exclude,omitempty"`
 	Rules        map[string]RuleConfig `json:"rules"`
 	Overrides    []Override            `json:"overrides,omitempty"`
+	Test         TestConfig            `json:"test"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -66,7 +84,7 @@ func DefaultConfig() *Config {
 }
 
 // ForProfile returns a pre-tuned configuration for one of:
-// "strict", "balanced", "fast", or "ci".
+// "strict", "balanced", "fast", "ci", or "security".
 func ForProfile(profile string) (*Config, error) {
 	name := strings.ToLower(strings.TrimSpace(profile))
 	if name == "" {
@@ -86,6 +104,12 @@ func ForProfile(profile string) (*Config, error) {
 			"**/*_gen.go",
 		},
 		Rules: make(map[string]RuleConfig, len(AllRuleIDs)),
+		Test: TestConfig{
+			Race:           true,
+			Repeat:         1,
+			Proptest:       true,
+			FailFastStatic: true,
+		},
 	}
 
 	switch name {
@@ -93,7 +117,10 @@ func ForProfile(profile string) (*Config, error) {
 		for _, id := range AllRuleIDs {
 			sev := "warning"
 			switch id {
-			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005", "SYUBIL007", "SYUBIL009", "SYUBIL011":
+			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005",
+				"SYUBIL007", "SYUBIL009", "SYUBIL011",
+				"SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL016",
+				"SYUBIL018", "SYUBIL019":
 				sev = "error"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -101,11 +128,14 @@ func ForProfile(profile string) (*Config, error) {
 	case "strict":
 		cfg.FailOn = "warning"
 		cfg.IncludeTests = true
+		cfg.Test.Repeat = 3
 		for _, id := range AllRuleIDs {
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
 		}
 	case "fast":
 		cfg.TimeoutMS = 5000
+		cfg.Test.Race = false
+		cfg.Test.Proptest = false
 		for _, id := range AllRuleIDs {
 			enabled := id == "SYUBIL001" || id == "SYUBIL002" || id == "SYUBIL003" || id == "SYUBIL004" || id == "SYUBIL005"
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(enabled), Severity: "error"}
@@ -116,13 +146,28 @@ func ForProfile(profile string) (*Config, error) {
 		cfg.TimeoutMS = 60000
 		for _, id := range AllRuleIDs {
 			sev := "error"
-			if id == "SYUBIL008" || id == "SYUBIL010" {
+			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" {
 				sev = "warning"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
 		}
+	case "security":
+		cfg.FailOn = "error"
+		cfg.IncludeTests = false
+		cfg.TimeoutMS = 30000
+		for _, id := range AllRuleIDs {
+			switch id {
+			case "SYUBIL009", "SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016",
+				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020":
+				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
+			case "SYUBIL008":
+				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(false), Severity: "off"}
+			default:
+				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "warning"}
+			}
+		}
 	default:
-		return nil, fmt.Errorf("unknown syubil profile %q (expected strict, balanced, fast, or ci)", profile)
+		return nil, fmt.Errorf("unknown syubil profile %q (expected strict, balanced, fast, ci, or security)", profile)
 	}
 
 	return cfg, nil
@@ -181,7 +226,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("nil config")
 	}
 	switch strings.ToLower(c.Profile) {
-	case "", "strict", "balanced", "fast", "ci":
+	case "", "strict", "balanced", "fast", "ci", "security":
 	default:
 		return fmt.Errorf("invalid profile %q", c.Profile)
 	}
@@ -195,6 +240,9 @@ func (c *Config) Validate() error {
 	}
 	if c.TimeoutMS < 0 {
 		return fmt.Errorf("timeout_ms must be >= 0, got %d", c.TimeoutMS)
+	}
+	if c.Test.Repeat < 0 {
+		return fmt.Errorf("test.repeat must be >= 0, got %d", c.Test.Repeat)
 	}
 	for id, rc := range c.Rules {
 		if err := validateSeverity(id, rc.Severity); err != nil {
@@ -316,7 +364,7 @@ func (c *Config) ConfigHash() string {
 // Template returns a clean, commented syubil.toml starter configuration.
 func Template() string {
 	return `# Syubil (슈빌) configuration file
-# Profiles: strict | balanced | fast | ci
+# Profiles: strict | balanced | fast | ci | security
 profile = "balanced"
 
 # Fail CI on "error" or "warning"
@@ -338,6 +386,12 @@ exclude = [
   "**/*_gen.go",
 ]
 
+[test]
+race = true
+repeat = 1
+proptest = true
+fail_fast_static = true
+
 [rules]
 SYUBIL001 = { enabled = true, severity = "error" }   # Division by zero
 SYUBIL002 = { enabled = true, severity = "error" }   # Math domain (Sqrt/Acos/Asin/Log)
@@ -350,6 +404,15 @@ SYUBIL008 = { enabled = true, severity = "warning" } # Flaky wall-clock test ass
 SYUBIL009 = { enabled = true, severity = "error" }   # Integer overflow / unbounded alloc
 SYUBIL010 = { enabled = true, severity = "warning" } # Panic-prone assertion / nil map
 SYUBIL011 = { enabled = true, severity = "error" }   # Static //syubil:no_alloc violation
+SYUBIL012 = { enabled = true, severity = "error" }   # Path traversal & Lstat->Open TOCTOU
+SYUBIL013 = { enabled = true, severity = "error" }   # Command / SQL / HTML injection
+SYUBIL014 = { enabled = true, severity = "error" }   # Weak crypto & timing leaks
+SYUBIL015 = { enabled = true, severity = "warning" } # Network / HTTP DoS traps
+SYUBIL016 = { enabled = true, severity = "error" }   # Hardcoded secrets / private keys
+SYUBIL017 = { enabled = true, severity = "warning" } # Static data-race detector
+SYUBIL018 = { enabled = true, severity = "error" }   # WaitGroup & channel bugs
+SYUBIL019 = { enabled = true, severity = "error" }   # Copy-of-lock & defer Unlock in loop
+SYUBIL020 = { enabled = true, severity = "warning" } # Resource / timer leaks
 
 # Example path-scoped override:
 # [[override]]

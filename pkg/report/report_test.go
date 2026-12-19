@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,5 +239,57 @@ func TestGitHubActionsAndBaseline(t *testing.T) {
 	}
 	if r.Summary.Failed != 0 || r.Summary.Warnings != 0 || r.Summary.Proved != 1 {
 		t.Fatalf("unexpected post-baseline summary: %+v", r.Summary)
+	}
+}
+
+func TestJUnitAndSummaryTable(t *testing.T) {
+	r := sampleReport("/repo/pkg/a.go", "/repo/pkg/b.go")
+	var junitBuf bytes.Buffer
+	if err := WriteJUnit(&junitBuf, r, JUnitOptions{
+		SuiteName: "syubil-check",
+		BaseDir:   "/repo",
+	}); err != nil {
+		t.Fatalf("WriteJUnit error: %v", err)
+	}
+
+	var parsed struct {
+		XMLName  xml.Name `xml:"testsuites"`
+		Name     string   `xml:"name,attr"`
+		Tests    int      `xml:"tests,attr"`
+		Failures int      `xml:"failures,attr"`
+		Suites   []struct {
+			Name      string `xml:"name,attr"`
+			Tests     int    `xml:"tests,attr"`
+			Failures  int    `xml:"failures,attr"`
+			TestCases []struct {
+				Name    string `xml:"name,attr"`
+				Failure *struct {
+					Message string `xml:"message,attr"`
+					Type    string `xml:"type,attr"`
+					Body    string `xml:",chardata"`
+				} `xml:"failure"`
+			} `xml:"testcase"`
+		} `xml:"testsuite"`
+	}
+	if err := xml.Unmarshal(junitBuf.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid JUnit XML: %v\n%s", err, junitBuf.String())
+	}
+	if parsed.Name != "syubil-check" || parsed.Tests != 3 || parsed.Failures != 1 {
+		t.Fatalf("unexpected JUnit summary: name=%q tests=%d failures=%d", parsed.Name, parsed.Tests, parsed.Failures)
+	}
+	if len(parsed.Suites) != 2 {
+		t.Fatalf("expected 2 package testsuites, got %d", len(parsed.Suites))
+	}
+
+	var tbl bytes.Buffer
+	if err := WriteSummaryTable(&tbl, r, SummaryTableOptions{IncludeProved: true}); err != nil {
+		t.Fatalf("WriteSummaryTable error: %v", err)
+	}
+	out := tbl.String()
+	if !strings.Contains(out, "SYUBIL001") || !strings.Contains(out, "SYUBIL-CONTRACT") {
+		t.Fatalf("missing rules in summary table:\n%s", out)
+	}
+	if !strings.Contains(out, "TOTAL: 2 packages") {
+		t.Fatalf("missing TOTAL footer in summary table:\n%s", out)
 	}
 }

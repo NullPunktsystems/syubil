@@ -15,16 +15,17 @@ func (b relBound) strongerThan(other relBound) bool {
 	return b.strict && !other.strict
 }
 
-func (b relBound) compose(next relBound) relBound {
+func (b relBound) compose(next relBound) (relBound, bool) {
 	d, ok := safeAdd64(b.delta, next.delta)
 	if !ok {
 		if b.delta > 0 && next.delta > 0 {
-			d = math.MaxInt64
-		} else {
-			d = math.MinInt64
+			// Positive overflow: u + MaxInt64 < w is a sound weaker bound.
+			return relBound{delta: math.MaxInt64, strict: true}, true
 		}
+		// Negative underflow: clamping to MinInt64 would unsoundly strengthen the bound.
+		return relBound{}, false
 	}
-	return relBound{delta: d, strict: b.strict || next.strict}
+	return relBound{delta: d, strict: b.strict || next.strict}, true
 }
 
 func weakerBound(a, b relBound) relBound {
@@ -79,9 +80,10 @@ func (g *RelGraph) AddDiff(u, v string, delta int64, strict bool) bool {
 	}
 	// Check if v -> u already proves a contradicting bound.
 	if rev, ok := g.query(v, u); ok {
-		comb := b.compose(rev)
-		if comb.delta > 0 || (comb.delta == 0 && comb.strict) {
-			return false
+		if comb, ok := b.compose(rev); ok {
+			if comb.delta > 0 || (comb.delta == 0 && comb.strict) {
+				return false
+			}
 		}
 	}
 	m, ok := g.edges[u]
@@ -159,7 +161,10 @@ func (g *RelGraph) Kill(v string) {
 			if w == p.u {
 				continue
 			}
-			comb := p.b.compose(ob)
+			comb, ok := p.b.compose(ob)
+			if !ok {
+				continue
+			}
 			m := g.edges[p.u]
 			if cur, exists := m[w]; !exists || comb.strongerThan(cur) {
 				m[w] = comb
@@ -260,7 +265,10 @@ func (g *RelGraph) query(start, target string) (relBound, bool) {
 				if !visited[v] {
 					continue
 				}
-				cand := ub.compose(eb)
+				cand, ok := ub.compose(eb)
+				if !ok {
+					continue
+				}
 				if cur, exists := best[v]; !exists || cand.strongerThan(cur) {
 					best[v] = cand
 					changed = true

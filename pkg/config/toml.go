@@ -104,6 +104,8 @@ func applyTOMLKey(cfg *Config, section string, curOverride int, key, val string,
 	switch {
 	case section == "":
 		return applyRootKey(cfg, key, val, lineNum)
+	case section == "test":
+		return applyTestKey(&cfg.Test, key, val, lineNum)
 	case section == "rules":
 		rc, err := parseRuleValue(val, lineNum)
 		if err != nil {
@@ -210,6 +212,38 @@ func applyRootKey(cfg *Config, key, val string, lineNum int) error {
 		cfg.Exclude = arr
 	default:
 		return fmt.Errorf("line %d: unknown top-level key %q", lineNum, key)
+	}
+	return nil
+}
+
+func applyTestKey(tc *TestConfig, key, val string, lineNum int) error {
+	switch key {
+	case "race":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: test.race: %w", lineNum, err)
+		}
+		tc.Race = b
+	case "repeat":
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil {
+			return fmt.Errorf("line %d: test.repeat: %w", lineNum, err)
+		}
+		tc.Repeat = n
+	case "proptest":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: test.proptest: %w", lineNum, err)
+		}
+		tc.Proptest = b
+	case "fail_fast_static":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: test.fail_fast_static: %w", lineNum, err)
+		}
+		tc.FailFastStatic = b
+	default:
+		return fmt.Errorf("line %d: unknown [test] key %q", lineNum, key)
 	}
 	return nil
 }

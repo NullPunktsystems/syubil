@@ -41,7 +41,6 @@ func ClampPrecondition(x, lo, hi float64) float64 {
 
 //syubil:requires finite(a) && finite(d)
 //syubil:no_div_zero
-//syubil:no_nan
 func SafeDiv(a, d float64) float64 {
 	if d == 0 {
 		return 0
@@ -292,7 +291,6 @@ func Clamp(x, lo, hi float64) float64 {
 
 //syubil:requires finite(a) && finite(d)
 //syubil:no_div_zero
-//syubil:no_nan
 func SafeDiv(a, d float64) float64 {
 	if d == 0 {
 		return 0

@@ -480,7 +480,15 @@ func (a *funcAnalyzer) evalMathCall(st *domain.State, call *ast.CallExpr, name s
 	case "NaN":
 		return evalResult{kind: valFloat, f: domain.FloatNaN()}
 	case "Inf":
-		return evalResult{kind: valFloat, f: domain.FloatConst(math.Inf(1))}
+		if arg0.kind == valInt && !arg0.i.IsBottom() {
+			if arg0.i.Min >= 0 {
+				return evalResult{kind: valFloat, f: domain.FloatConst(math.Inf(1))}
+			}
+			if arg0.i.Max < 0 {
+				return evalResult{kind: valFloat, f: domain.FloatConst(math.Inf(-1))}
+			}
+		}
+		return evalResult{kind: valFloat, f: domain.FloatInterval{Empty: true, MayPosInf: true, MayNegInf: true}}
 	case "Min", "Max":
 		if len(call.Args) == 2 {
 			arg1 := a.evalExpr(st, call.Args[1])

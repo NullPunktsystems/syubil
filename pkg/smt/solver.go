@@ -219,20 +219,20 @@ func (s *Solver) tryAssertOctagon(c Constraint) bool {
 		}
 	}
 
-	rhs := c.RHS.Float64()
-	assertDir := func(signFlip int, bound float64, strict bool) {
+	rhs := c.RHS
+	assertDir := func(signFlip int, bound Rat, strict bool) {
 		if len(items) == 1 {
 			v := s.oct.Var(items[0].name)
 			if items[0].sgn*signFlip > 0 {
-				s.oct.AssertUpper(v, bound, strict)
+				s.oct.AssertUpperRat(v, bound, strict)
 			} else {
-				s.oct.AssertLower(v, -bound, strict)
+				s.oct.AssertLowerRat(v, bound.Neg(), strict)
 			}
 			return
 		}
 		v1 := s.oct.Var(items[0].name)
 		v2 := s.oct.Var(items[1].name)
-		s.oct.AssertOctagon(items[0].sgn*signFlip, v1, items[1].sgn*signFlip, v2, bound, strict)
+		s.oct.AssertOctagonRat(items[0].sgn*signFlip, v1, items[1].sgn*signFlip, v2, bound, strict)
 	}
 
 	switch c.Op {
@@ -241,12 +241,12 @@ func (s *Solver) tryAssertOctagon(c Constraint) bool {
 	case OpLT:
 		assertDir(1, rhs, true)
 	case OpGE:
-		assertDir(-1, -rhs, false)
+		assertDir(-1, rhs.Neg(), false)
 	case OpGT:
-		assertDir(-1, -rhs, true)
+		assertDir(-1, rhs.Neg(), true)
 	case OpEQ:
 		assertDir(1, rhs, false)
-		assertDir(-1, -rhs, false)
+		assertDir(-1, rhs.Neg(), false)
 	}
 	return true
 }
@@ -261,18 +261,13 @@ func (s *Solver) Check() Status {
 
 // Model extracts a concrete satisfying assignment if the constraints are Sat.
 func (s *Solver) Model() (Model, bool) {
+	var rm map[string]Rat
+	var ok bool
 	if s.nonOctCount == 0 {
-		fm, ok := s.oct.Model()
-		if !ok {
-			return Model{}, false
-		}
-		rm := make(map[string]Rat, len(fm))
-		for k, v := range fm {
-			rm[k] = RatFloat(v)
-		}
-		return Model{Floats: fm, Rats: rm}, true
+		rm, ok = s.oct.ModelRat()
+	} else {
+		rm, ok = s.simp.ModelRat()
 	}
-	rm, ok := s.simp.ModelRat()
 	if !ok {
 		return Model{}, false
 	}

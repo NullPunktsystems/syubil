@@ -254,6 +254,11 @@ func buildSARIFRule(ruleID, kind, level string) sarifRule {
 	}
 }
 
+// RuleDescription returns the canonical short description for a Syubil rule ID.
+func RuleDescription(ruleID string) string {
+	return ruleDescriptions[strings.ToUpper(strings.TrimSpace(ruleID))]
+}
+
 var ruleDescriptions = map[string]string{
 	"SYUBIL001":       "Potential division or modulo by zero without a provable non-zero guard",
 	"SYUBIL002":       "Potential math domain error (NaN) on math.Sqrt, math.Log, math.Acos, or math.Asin",
@@ -266,6 +271,15 @@ var ruleDescriptions = map[string]string{
 	"SYUBIL009":       "Integer overflow in allocation size or unbounded io.ReadAll on untrusted stream",
 	"SYUBIL010":       "Panic-prone unchecked type assertion, nil map write, or ignored Close/Write error",
 	"SYUBIL011":       "Heap allocation inside function annotated with //syubil:no_alloc",
+	"SYUBIL012":       "Path traversal or os.Lstat-to-Open TOCTOU race without containment / O_NOFOLLOW",
+	"SYUBIL013":       "Command, SQL, or HTML template injection from untrusted variable",
+	"SYUBIL014":       "Weak cryptography, insecure TLS, or non-constant-time secret comparison",
+	"SYUBIL015":       "Network or HTTP DoS trap (missing Client.Timeout or Server.ReadHeaderTimeout)",
+	"SYUBIL016":       "Hardcoded secret, private key PEM block, or high-entropy API key",
+	"SYUBIL017":       "Unsynchronized concurrent access to shared field or package global",
+	"SYUBIL018":       "WaitGroup or channel misuse (wg.Add inside goroutine, deadlock, double close)",
+	"SYUBIL019":       "Copy of sync lock by value or defer mu.Unlock() inside a loop",
+	"SYUBIL020":       "Timer or handle leak (time.After in loop, unclosed sql.Rows/Response.Body/File)",
 	"SYUBIL-CONTRACT": "Formal contract obligation (requires/ensures/safety invariant)",
 	"SYUBIL-DEADLOCK": "Potential mutex re-entrancy, lock-order cycle, or lock leak",
 }

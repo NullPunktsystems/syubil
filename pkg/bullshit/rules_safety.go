@@ -25,7 +25,7 @@ func checkUnsafeAndAliasing(fset *token.FileSet, pkgName, fnName string, fd *ast
 		case *ast.CallExpr:
 			if isSelectorCall(node, "unsafe", "Slice") && len(node.Args) == 2 {
 				lenExpr := node.Args[1]
-				if !isConstantLiteral(lenExpr) && !isExprGuarded(lenExpr, guardedVars) {
+				if !isConstantLiteral(lenExpr) && !isExprGuardedAt(lenExpr, guardedVars, node.Pos()) {
 					findings = append(findings, makeFinding(
 						fset, RuleUnsafeAliasing, "unsafe_slice_bounds", pkgName, fnName, node.Pos(),
 						report.SeverityError,
@@ -119,9 +119,14 @@ func checkAllocAndZipBomb(fset *token.FileSet, pkgName, fnName string, fd *ast.F
 				if ce, ok := node.Rhs[0].(*ast.CallExpr); ok {
 					if isSelectorCall(ce, "io", "LimitReader") {
 						limitedReaders[lhsName] = true
+						delete(untrustedReaders, lhsName)
 					} else if src := untrustedReaderSource(ce); src != "" {
 						untrustedReaders[lhsName] = src
+						delete(limitedReaders, lhsName)
 					}
+				} else if sel, ok := node.Rhs[0].(*ast.SelectorExpr); ok && sel.Sel.Name == "Body" {
+					untrustedReaders[lhsName] = "HTTP Body"
+					delete(limitedReaders, lhsName)
 				}
 			}
 
@@ -130,7 +135,7 @@ func checkAllocAndZipBomb(fset *token.FileSet, pkgName, fnName string, fd *ast.F
 			if isIdentCall(node, "make") && len(node.Args) >= 2 {
 				if _, isSlice := node.Args[0].(*ast.ArrayType); isSlice {
 					for _, szArg := range node.Args[1:] {
-						if hasVariableMultiply(szArg) && !isExprGuarded(szArg, guardedVars) {
+						if hasVariableMultiply(szArg) && !isExprGuardedAt(szArg, guardedVars, node.Pos()) {
 							findings = append(findings, makeFinding(
 								fset, RuleAllocOverflow, "unchecked_mul_alloc", pkgName, fnName, node.Pos(),
 								report.SeverityError,
@@ -165,16 +170,19 @@ func checkAllocAndZipBomb(fset *token.FileSet, pkgName, fnName string, fd *ast.F
 	return findings
 }
 
-func collectGuardedVars(body *ast.BlockStmt) map[string]bool {
-	guarded := make(map[string]bool)
+func collectGuardedVars(body *ast.BlockStmt) map[string]token.Pos {
+	guarded := make(map[string]token.Pos)
 	ast.Inspect(body, func(n ast.Node) bool {
 		ifs, ok := n.(*ast.IfStmt)
 		if !ok {
 			return true
 		}
+		ifPos := ifs.Pos()
 		ast.Inspect(ifs.Cond, func(cn ast.Node) bool {
 			if id, ok := cn.(*ast.Ident); ok {
-				guarded[id.Name] = true
+				if prev, exists := guarded[id.Name]; !exists || ifPos < prev {
+					guarded[id.Name] = ifPos
+				}
 			}
 			return true
 		})
@@ -197,7 +205,7 @@ func isConstantLiteral(e ast.Expr) bool {
 	return false
 }
 
-func isExprGuarded(e ast.Expr, guarded map[string]bool) bool {
+func isExprGuardedAt(e ast.Expr, guarded map[string]token.Pos, usePos token.Pos) bool {
 	hasVar := false
 	allGuarded := true
 	ast.Inspect(e, func(n ast.Node) bool {
@@ -205,7 +213,7 @@ func isExprGuarded(e ast.Expr, guarded map[string]bool) bool {
 		case *ast.CallExpr:
 			// Skip function name ident (e.g. len(s), int(x)); inspect args only.
 			for _, arg := range x.Args {
-				if !isExprGuarded(arg, guarded) {
+				if !isExprGuardedAt(arg, guarded, usePos) {
 					allGuarded = false
 				}
 			}
@@ -216,7 +224,7 @@ func isExprGuarded(e ast.Expr, guarded map[string]bool) bool {
 				return true
 			}
 			hasVar = true
-			if !guarded[x.Name] {
+			if gPos, ok := guarded[x.Name]; !ok || gPos >= usePos {
 				allGuarded = false
 			}
 		}

@@ -195,7 +195,9 @@ func (a *funcAnalyzer) walkDeclStmt(st *domain.State, ds *ast.DeclStmt) *domain.
 			if idx < len(vs.Values) {
 				val := a.evalExpr(st, vs.Values[idx])
 				a.bindVar(st, name.Name, val)
+				a.linearFacts = tryBindLinearAssignment(st, a.linearFacts, name.Name, vs.Values[idx])
 			} else {
+				a.linearFacts = killSMTVar(a.linearFacts, name.Name)
 				switch declKind {
 				case valFloat:
 					st.SetFloat(name.Name, domain.FloatConst(0))
@@ -238,6 +240,7 @@ func (a *funcAnalyzer) walkAssignStmt(st *domain.State, as *ast.AssignStmt) *dom
 	case token.ADD_ASSIGN, token.SUB_ASSIGN, token.MUL_ASSIGN, token.QUO_ASSIGN:
 		if len(as.Lhs) == 1 && len(as.Rhs) == 1 {
 			if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+				a.linearFacts = killSMTVar(a.linearFacts, id.Name)
 				binOp := compoundToBinary(as.Tok)
 				synth := &ast.BinaryExpr{X: id, Op: binOp, Y: as.Rhs[0]}
 				val := a.evalBinary(st, synth)
@@ -283,6 +286,7 @@ func (a *funcAnalyzer) walkIncDecStmt(st *domain.State, inc *ast.IncDecStmt) *do
 	if !ok {
 		return st
 	}
+	a.linearFacts = killSMTVar(a.linearFacts, id.Name)
 	cur := st.GetInt(id.Name)
 	if inc.Tok == token.INC {
 		st.SetInt(id.Name, cur.Add(domain.IntConst(1)))
@@ -412,11 +416,22 @@ func (a *funcAnalyzer) walkForStmt(st *domain.State, fs *ast.ForStmt) *domain.St
 		return cur
 	}
 
-	// Fast path for canonical counted loops:
+	mutated := collectMutatedVars(fs.Body)
+	if fs.Post != nil {
+		for k := range collectMutatedVars(fs.Post) {
+			mutated[k] = true
+		}
+	}
+	for name := range mutated {
+		a.linearFacts = killSMTVar(a.linearFacts, name)
+	}
+
+	// Fast path for canonical counted loops where no outer state is mutated
+	// in the loop body and there is no break exiting early:
 	//   for i := 0; i < len(s); i++
 	//   for i := 0; i <= n; i++
 	//   for i := n - 1; i >= 0; i--
-	if fs.Cond != nil && fs.Post != nil {
+	if fs.Cond != nil && fs.Post != nil && !hasLoopBreak(fs.Body) {
 		if bodySt, exitSt, ok := a.tryCountedForLoop(cur, fs); ok {
 			_ = a.walkBlock(bodySt, fs.Body)
 			return exitSt
@@ -425,12 +440,14 @@ func (a *funcAnalyzer) walkForStmt(st *domain.State, fs *ast.ForStmt) *domain.St
 
 	// General loop: bounded fixed-point iteration with widening.
 	loopSt := cur
+	converged := false
 	for iter := 0; iter < maxLoopWideningIters; iter++ {
 		bodyEntry := loopSt.Clone()
 		if fs.Cond != nil {
 			bodyEntry = a.refineGoCond(bodyEntry, fs.Cond, true)
 		}
 		if !bodyEntry.Reachable {
+			converged = true
 			break
 		}
 		bodyExit := a.walkBlock(bodyEntry, fs.Body)
@@ -438,10 +455,38 @@ func (a *funcAnalyzer) walkForStmt(st *domain.State, fs *ast.ForStmt) *domain.St
 			bodyExit = a.walkStmt(bodyExit, fs.Post)
 		}
 		next := loopSt.Widen(bodyExit)
+		if statesApproxEqual(loopSt, next) {
+			loopSt = next
+			converged = true
+			break
+		}
 		loopSt = next
 	}
+	if !converged {
+		// Sound fallback: widen all loop-mutated variables to Top so we never
+		// prove a false invariant from an unconverged loop.
+		for name := range mutated {
+			if _, ok := loopSt.Floats[name]; ok {
+				loopSt.SetFloat(name, domain.FloatTop())
+			}
+			if _, ok := loopSt.Ints[name]; ok {
+				loopSt.SetInt(name, domain.IntTop())
+			}
+			if _, ok := loopSt.Nulls[name]; ok {
+				loopSt.SetNull(name, domain.NullMaybe)
+			}
+			loopSt.Rels.Kill(name)
+		}
+		bodyEntry := loopSt.Clone()
+		if fs.Cond != nil {
+			bodyEntry = a.refineGoCond(bodyEntry, fs.Cond, true)
+		}
+		if bodyEntry.Reachable {
+			_ = a.walkBlock(bodyEntry, fs.Body)
+		}
+	}
 
-	if fs.Cond != nil {
+	if fs.Cond != nil && !hasLoopBreak(fs.Body) {
 		return a.refineGoCond(loopSt, fs.Cond, false)
 	}
 	return loopSt
@@ -457,24 +502,43 @@ func (a *funcAnalyzer) tryCountedForLoop(entry *domain.State, fs *ast.ForStmt) (
 		return nil, nil, false
 	}
 	varName := varIdent.Name
+
+	// Only take the fast path if the loop body does not mutate the loop counter
+	// or any outer tracked variable.
+	bodyMut := collectMutatedVars(fs.Body)
+	if bodyMut[varName] {
+		return nil, nil, false
+	}
+	for name := range bodyMut {
+		if _, ok := entry.Floats[name]; ok {
+			return nil, nil, false
+		}
+		if _, ok := entry.Ints[name]; ok {
+			return nil, nil, false
+		}
+		if _, ok := entry.Nulls[name]; ok {
+			return nil, nil, false
+		}
+	}
+
 	initVal := entry.GetInt(varName)
 
-	bodySt = entry.Clone()
+	widened := entry.Clone()
 	if inc.Tok == token.INC {
 		// Variable starts at initVal.Min and monotonically increases.
-		bodySt.SetInt(varName, domain.IntRange(initVal.Min, math.MaxInt64))
-		bodySt.Rels.Kill(varName)
+		widened.SetInt(varName, domain.IntRange(initVal.Min, math.MaxInt64))
+		widened.Rels.Kill(varName)
 		if initVal.Min >= 0 {
-			bodySt.Rels.AddLE("0", varName)
+			widened.Rels.AddLE("0", varName)
 		}
 	} else {
 		// Variable starts at initVal.Max and monotonically decreases.
-		bodySt.SetInt(varName, domain.IntRange(math.MinInt64, initVal.Max))
-		bodySt.Rels.Kill(varName)
+		widened.SetInt(varName, domain.IntRange(math.MinInt64, initVal.Max))
+		widened.Rels.Kill(varName)
 	}
 
-	bodySt = a.refineGoCond(bodySt, fs.Cond, true)
-	exitSt = a.refineGoCond(entry.Clone(), fs.Cond, false)
+	bodySt = a.refineGoCond(widened.Clone(), fs.Cond, true)
+	exitSt = a.refineGoCond(widened.Clone(), fs.Cond, false)
 	return bodySt, exitSt, true
 }
 
@@ -483,28 +547,133 @@ func (a *funcAnalyzer) walkRangeStmt(st *domain.State, rs *ast.RangeStmt) *domai
 	baseSym := a.exprSym(rs.X)
 	lenSym := "len(" + baseSym + ")"
 
-	bodySt := st.Clone()
-	if rs.Key != nil {
-		if id, ok := rs.Key.(*ast.Ident); ok && id.Name != "_" {
-			// Inside `for i := range s`, Go guarantees 0 <= i < len(s).
-			bodySt.SetInt(id.Name, domain.IntNonNeg())
-			bodySt.Rels.Kill(id.Name)
-			bodySt.Rels.AddLE("0", id.Name)
-			if baseSym != "" {
-				bodySt.Rels.AddLT(id.Name, lenSym)
-				bodySt.Rels.AddLT("0", lenSym)
-			}
-		}
-	}
-	if rs.Value != nil {
-		if id, ok := rs.Value.(*ast.Ident); ok && id.Name != "_" {
-			k := a.kindOfExpr(id)
-			a.seedVar(bodySt, id.Name, k)
-		}
+	mutated := collectMutatedVars(rs.Body)
+	for name := range mutated {
+		a.linearFacts = killSMTVar(a.linearFacts, name)
 	}
 
-	_ = a.walkBlock(bodySt, rs.Body)
-	return st
+	loopSt := st.Clone()
+	converged := false
+	for iter := 0; iter < maxLoopWideningIters; iter++ {
+		bodySt := loopSt.Clone()
+		if rs.Key != nil {
+			if id, ok := rs.Key.(*ast.Ident); ok && id.Name != "_" {
+				// Inside `for i := range s`, Go guarantees 0 <= i < len(s).
+				bodySt.SetInt(id.Name, domain.IntNonNeg())
+				bodySt.Rels.Kill(id.Name)
+				bodySt.Rels.AddLE("0", id.Name)
+				if baseSym != "" {
+					bodySt.Rels.AddLT(id.Name, lenSym)
+					bodySt.Rels.AddLT("0", lenSym)
+				}
+			}
+		}
+		if rs.Value != nil {
+			if id, ok := rs.Value.(*ast.Ident); ok && id.Name != "_" {
+				k := a.kindOfExpr(id)
+				a.seedVar(bodySt, id.Name, k)
+			}
+		}
+
+		bodyOut := a.walkBlock(bodySt, rs.Body)
+		next := loopSt.Widen(bodyOut)
+		if statesApproxEqual(loopSt, next) {
+			loopSt = next
+			converged = true
+			break
+		}
+		loopSt = next
+	}
+	if !converged {
+		for name := range mutated {
+			if _, ok := loopSt.Floats[name]; ok {
+				loopSt.SetFloat(name, domain.FloatTop())
+			}
+			if _, ok := loopSt.Ints[name]; ok {
+				loopSt.SetInt(name, domain.IntTop())
+			}
+			if _, ok := loopSt.Nulls[name]; ok {
+				loopSt.SetNull(name, domain.NullMaybe)
+			}
+			loopSt.Rels.Kill(name)
+		}
+	}
+	return loopSt
+}
+
+func collectMutatedVars(node ast.Node) map[string]bool {
+	out := make(map[string]bool)
+	if node == nil {
+		return out
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range s.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+					out[id.Name] = true
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, ok := s.X.(*ast.Ident); ok && id.Name != "_" {
+				out[id.Name] = true
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func hasLoopBreak(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			// Unlabeled break inside a nested loop/switch/select targets that inner construct.
+			return false
+		case *ast.BranchStmt:
+			if x.Tok == token.BREAK {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func statesApproxEqual(a, b *domain.State) bool {
+	if a.Reachable != b.Reachable {
+		return false
+	}
+	if !a.Reachable {
+		return true
+	}
+	if len(a.Floats) != len(b.Floats) || len(a.Ints) != len(b.Ints) || len(a.Nulls) != len(b.Nulls) {
+		return false
+	}
+	for k, va := range a.Floats {
+		if vb, ok := b.Floats[k]; !ok || va != vb {
+			return false
+		}
+	}
+	for k, va := range a.Ints {
+		if vb, ok := b.Ints[k]; !ok || va != vb {
+			return false
+		}
+	}
+	for k, va := range a.Nulls {
+		if vb, ok := b.Nulls[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *funcAnalyzer) walkReturnStmt(st *domain.State, ret *ast.ReturnStmt) {
@@ -756,6 +925,10 @@ func (a *funcAnalyzer) refineGoComparison(st *domain.State, op token.Token, lhs,
 		switch op {
 		case token.LSS:
 			nl, nr := domain.RefineFloatLT(lf, rf)
+			if nl.IsBottom() || nr.IsBottom() {
+				st.MarkUnreachable()
+				return st
+			}
 			if isAssignableSym(lhs) && lSym != "" {
 				st.SetFloat(lSym, nl)
 			}
@@ -767,6 +940,10 @@ func (a *funcAnalyzer) refineGoComparison(st *domain.State, op token.Token, lhs,
 			}
 		case token.LEQ:
 			nl, nr := domain.RefineFloatLE(lf, rf)
+			if nl.IsBottom() || nr.IsBottom() {
+				st.MarkUnreachable()
+				return st
+			}
 			if isAssignableSym(lhs) && lSym != "" {
 				st.SetFloat(lSym, nl)
 			}
@@ -778,6 +955,10 @@ func (a *funcAnalyzer) refineGoComparison(st *domain.State, op token.Token, lhs,
 			}
 		case token.GTR:
 			nr, nl := domain.RefineFloatLT(rf, lf)
+			if nl.IsBottom() || nr.IsBottom() {
+				st.MarkUnreachable()
+				return st
+			}
 			if isAssignableSym(lhs) && lSym != "" {
 				st.SetFloat(lSym, nl)
 			}
@@ -789,6 +970,10 @@ func (a *funcAnalyzer) refineGoComparison(st *domain.State, op token.Token, lhs,
 			}
 		case token.GEQ:
 			nr, nl := domain.RefineFloatLE(rf, lf)
+			if nl.IsBottom() || nr.IsBottom() {
+				st.MarkUnreachable()
+				return st
+			}
 			if isAssignableSym(lhs) && lSym != "" {
 				st.SetFloat(lSym, nl)
 			}
@@ -802,6 +987,10 @@ func (a *funcAnalyzer) refineGoComparison(st *domain.State, op token.Token, lhs,
 			lf.MayNaN = false
 			rf.MayNaN = false
 			m := lf.Meet(rf)
+			if m.IsBottom() {
+				st.MarkUnreachable()
+				return st
+			}
 			if isAssignableSym(lhs) && lSym != "" {
 				st.SetFloat(lSym, m)
 			}

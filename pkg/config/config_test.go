@@ -7,13 +7,19 @@ import (
 )
 
 func TestProfilesAndDefaults(t *testing.T) {
-	for _, name := range []string{"strict", "balanced", "fast", "ci"} {
+	if len(AllRuleIDs) != 20 {
+		t.Fatalf("expected 20 rules in AllRuleIDs, got %d", len(AllRuleIDs))
+	}
+	for _, name := range []string{"strict", "balanced", "fast", "ci", "security"} {
 		cfg, err := ForProfile(name)
 		if err != nil {
 			t.Fatalf("ForProfile(%q): %v", name, err)
 		}
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("Validate(%q): %v", name, err)
+		}
+		if len(cfg.Rules) != 20 {
+			t.Fatalf("profile %q should configure all 20 rules, got %d", name, len(cfg.Rules))
 		}
 	}
 	if _, err := ForProfile("nonexistent"); err == nil {
@@ -26,6 +32,19 @@ func TestProfilesAndDefaults(t *testing.T) {
 	}
 	if fast.RuleEnabled("SYUBIL008", "pkg/a_test.go") {
 		t.Fatal("fast profile should disable SYUBIL008")
+	}
+	if fast.Test.Race || fast.Test.Proptest {
+		t.Fatalf("fast profile should disable race/proptest: %+v", fast.Test)
+	}
+
+	sec, _ := ForProfile("security")
+	for _, id := range []string{"SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016", "SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020"} {
+		if !sec.RuleEnabled(id, "pkg/a.go") || sec.RuleSeverity(id, "pkg/a.go") != "error" {
+			t.Fatalf("security profile must enable %s as error", id)
+		}
+	}
+	if sec.RuleEnabled("SYUBIL008", "pkg/a_test.go") {
+		t.Fatal("security profile should disable SYUBIL008")
 	}
 }
 
@@ -44,9 +63,16 @@ exclude = [
   "**/*_generated.go",
 ]
 
+[test]
+race = false
+repeat = 5
+proptest = false
+fail_fast_static = true
+
 [rules]
 SYUBIL008 = { enabled = false }
 SYUBIL010 = "error"
+SYUBIL014 = { enabled = true, severity = "error" }
 
 [rules.SYUBIL006]
 enabled = true
@@ -69,6 +95,12 @@ exclude = true
 	}
 	if cfg.CacheDir != ".custom-cache" || cfg.Baseline != ".syubil-baseline.json" || !cfg.IncludeTests {
 		t.Fatalf("unexpected paths/flags: %+v", cfg)
+	}
+	if cfg.Test.Race || cfg.Test.Repeat != 5 || cfg.Test.Proptest || !cfg.Test.FailFastStatic {
+		t.Fatalf("unexpected [test] section: %+v", cfg.Test)
+	}
+	if !cfg.RuleEnabled("SYUBIL014", "pkg/foo.go") || cfg.RuleSeverity("SYUBIL014", "pkg/foo.go") != "error" {
+		t.Fatal("SYUBIL014 should be enabled error")
 	}
 	if cfg.RuleEnabled("SYUBIL008", "pkg/foo.go") {
 		t.Fatal("SYUBIL008 should be disabled")

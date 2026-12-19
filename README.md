@@ -5,7 +5,7 @@
 <h1 align="center">Syubil (슈빌)</h1>
 
 <p align="center">
-  <strong>Ultra-fast, 100% pure-Go static formal contract verifier, deadlock prover, and automatic contract inference engine.</strong>
+  <strong>Ultra-fast, 100% pure-Go static formal contract verifier, security &amp; concurrency prover, and two-stage test runner.</strong>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 
 ## Overview
 
-Syubil (`슈빌`) mathematically proves Go function contracts across **all possible inputs** at build time without compiling test binaries, forking the Go compiler, or shipping C/C++ solver dependencies.
+Syubil (`슈빌`) mathematically proves Go function contracts across **all possible inputs** at build time without compiling test binaries, forking the Go compiler, or shipping C/C++ solver dependencies. It combines an IEEE-754 interval & exact-rational SMT prover, static deadlock/security/concurrency analyzers (`SYUBIL001`..`SYUBIL020`), and a two-stage `syubil test` runner with contract-guided boundary property testing and parallel `go test -race` orchestration.
 
 Standard Go doc comments declare preconditions, postconditions, and safety properties:
 
@@ -60,8 +60,34 @@ Syubil parses standard Go comments prefixed with `//syubil:` (or the `//prove:` 
 | `//syubil:no_div_zero` | Every `/` and `%` denominator provably excludes `0` and `NaN`. |
 | `//syubil:no_oob` | Every `s[i]` and `s[lo:hi]` satisfies `0 <= i < len(s)` and `0 <= lo <= hi <= len(s)`. |
 | `//syubil:no_nil` | Every pointer dereference (`*p`, `p.Field`) is provably non-nil. |
+| `//syubil:no_alloc` | Function body avoids heap-escaping allocations (`SYUBIL011`). |
 
 Supported expression primitives: `finite(x)`, `nan(x)`, `inf(x)`, `nonnil(p)`, `nil(p)`, `len(s)`, `abs(x)`, chained comparisons (`0 <= i < len(s)`), implication (`=>`), boolean operators (`&&`, `||`, `!`), and arithmetic (`+`, `-`, `*`, `/`).
+
+## Static Rules (`SYUBIL001`..`SYUBIL020`)
+
+| Rule ID | Category | Detects |
+| :--- | :--- | :--- |
+| `SYUBIL001` | Math / Safety | Division or modulo by zero without a provable non-zero guard |
+| `SYUBIL002` | Math / Safety | `math.Sqrt`, `math.Log`, `math.Acos`, or `math.Asin` domain violation (`NaN`) |
+| `SYUBIL003` | Math / Safety | Floating-point clamp vulnerable to IEEE-754 `NaN` bypass |
+| `SYUBIL004` | Memory Safety | Slice or array indexing out of bounds without length guard |
+| `SYUBIL005` | Memory Safety | Pointer dereference without nil check |
+| `SYUBIL006` | Reliability | Resource, `context.WithCancel`, `time.Ticker`, or goroutine leak |
+| `SYUBIL007` | Memory Safety | `unsafe.Slice` overflow or 2-index subslice backing-array aliasing on `append` |
+| `SYUBIL008` | Test Hygiene | Flaky wall-clock `time.Sleep` or absolute latency assertion in non-benchmark tests |
+| `SYUBIL009` | Security / DoS | Integer overflow in allocation size or unbounded `io.ReadAll` on untrusted stream |
+| `SYUBIL010` | Reliability | Unchecked type assertion, nil-map write, or ignored `Close()`/`Write()` error |
+| `SYUBIL011` | Performance | Heap allocation inside a function annotated with `//syubil:no_alloc` |
+| `SYUBIL012` | Security | Path traversal (`filepath.Join` without containment) and `os.Lstat`->`Open` TOCTOU (`O_NOFOLLOW`) |
+| `SYUBIL013` | Security | Command (`exec.Command` shell), SQL (`fmt.Sprintf` query), or `template.HTML` injection |
+| `SYUBIL014` | Security | Weak crypto (`math/rand` in security funcs, MD5/SHA1), `InsecureSkipVerify: true`, timing-leak `==` on secrets |
+| `SYUBIL015` | Security / DoS | `http.DefaultClient` / `&http.Client{}` without `Timeout`, or `http.Server` without `ReadHeaderTimeout` |
+| `SYUBIL016` | Security | Hardcoded secrets, PEM private keys, or high-entropy API keys (ignoring test placeholders) |
+| `SYUBIL017` | Concurrency | Static data-race detector (unsynchronized shared field/global mutated in goroutine or across methods) |
+| `SYUBIL018` | Concurrency | `wg.Add` inside `go func()`, unbuffered channel send+recv deadlock, or double `close(ch)` |
+| `SYUBIL019` | Concurrency | Copy of `sync.Mutex`/`RWMutex`/`WaitGroup` by value and `defer mu.Unlock()` inside a loop |
+| `SYUBIL020` | Concurrency | `time.After` inside `for { select }` loops and unclosed `sql.Rows`/`http.Response.Body`/`os.File` handles |
 
 ## Quick Start
 
@@ -75,16 +101,23 @@ CGO_ENABLED=0 go build ./cmd/syubil
 nix develop --command env CGO_ENABLED=0 go build ./cmd/syubil
 ```
 
-Run Syubil on any Go project (single-module, `go.work`, or nested multi-module trees):
+Run `syubil check` and `syubil test` on any Go project (single-module, `go.work`, or nested multi-module trees):
 
 ```bash
-# Generate a starter syubil.toml configuration file
+# Generate a starter syubil.toml (all 20 rules + [test] config)
 ./syubil init
 
-# Unified parallel cached check (contracts + SMT + deadlocks + hazards + leaks/overflows)
+# Unified parallel cached check (contracts + SMT + deadlocks + SYUBIL001..SYUBIL020)
 ./syubil check ./...
+./syubil check --profile security --summary ./...
 ./syubil check --profile strict --sarif ./... > syubil.sarif
+./syubil check --profile ci --junit ./... > syubil-check.xml
 ./syubil check --profile ci --github-actions ./...
+
+# Two-stage test runner (Stage 1: ms static fail-fast; Stage 2: proptests + parallel go test -race)
+./syubil test ./...
+./syubil test --race --proptest --repeat 3 --junit-out junit.xml ./...
+./syubil test --changed-only --json ./...
 
 # Adopt incrementally on legacy repos with a deterministic baseline
 ./syubil baseline --out .syubil-baseline.json ./...
@@ -100,14 +133,14 @@ Example output on `examples/aerospace`:
 
 ```text
 PROVED examples/aerospace/math.go:11: Clamp (8 checks)
-PROVED examples/aerospace/math.go:28: SafeDiv (3 checks)
-PROVED examples/aerospace/math.go:40: PrandtlGlauert (6 checks)
-PROVED examples/aerospace/math.go:51: AngleFromCos (3 checks)
-PROVED examples/aerospace/math.go:60: LogPressureRatio (4 checks)
-PROVED examples/aerospace/math.go:66: SumStations (1 checks)
-PROVED examples/aerospace/math.go:78: MeanStationRange (3 checks)
-PROVED examples/aerospace/math.go:92: ReadSensor (1 checks)
-PROVED 8 contracts across 1 packages in 16.04 ms
+PROVED examples/aerospace/math.go:27: SafeDiv (1 checks)
+PROVED examples/aerospace/math.go:39: PrandtlGlauert (6 checks)
+PROVED examples/aerospace/math.go:50: AngleFromCos (3 checks)
+PROVED examples/aerospace/math.go:59: LogPressureRatio (4 checks)
+PROVED examples/aerospace/math.go:65: SumStations (2 checks)
+PROVED examples/aerospace/math.go:77: MeanStationRange (4 checks)
+PROVED examples/aerospace/math.go:91: ReadSensor (1 checks)
+PROVED 8 contracts across 1 packages in 22.05 ms
 ```
 
 ## Architecture
@@ -115,17 +148,20 @@ PROVED 8 contracts across 1 packages in 16.04 ms
 Every package is 100% pure Go with zero third-party dependencies:
 
 - `pkg/contract`: Lexer, recursive-descent expression parser (with chained comparisons and implication), Go AST doc-comment extractor, crisp diagnostics, and `FuzzParse`.
-- `pkg/domain`: Conservative IEEE-754 `FloatInterval` (`[Min, Max]`, `ExclZero`, `MayNaN`, `MayPosInf`, `MayNegInf`), overflow-safe `IntInterval`, `Nullability`, and symbolic Relational Ordering Graph (`RelGraph`) for proving symbolic invariants like `lo <= hi => lo <= result <= hi` and `0 <= i < len(s)`.
-- `pkg/prover`: Parallel `go/parser` + `go/types` path-sensitive forward analyzer backed by `pkg/smt` for multi-variable linear arithmetic (`x + y <= max`, `offset + n <= len(buf)`, `lerp in [a, b]`), IEEE-754 branch refinement, counted `for`/`range` loop-bound proofs, inter-procedural summaries, and concrete counterexample synthesis.
-- `pkg/smt`: Exact rational arithmetic, Miné strong-closure Octagon DBM (`+-x +- y <= c`), and Dutertre-de Moura Dual-Simplex linear inequality solver with incremental `Push`/`Pop` scopes and concrete model extraction.
-- `pkg/lockcheck`: Static `sync.Mutex` and `sync.RWMutex` analyzer proving absence of intra- and inter-procedural re-entrant lock deadlocks, AB/BA lock-order cycles, leaked locks on early returns, and mismatched unlocks.
+- `pkg/domain`: Sound IEEE-754 `FloatInterval` (outward ULP rounding, `ExclZero`, `MayNaN`, `MayPosInf`, `MayNegInf`), overflow-safe `IntInterval`, `Nullability`, and symbolic Relational Ordering Graph (`RelGraph`).
+- `pkg/smt`: Exact `Rat` + `DeltaRat` arithmetic, exact-rational Miné strong-closure Octagon DBM (`+-x +- y <= c`), and Dutertre-de Moura Dual-Simplex solver with `Push`/`Pop` scopes, model extraction, and a 2,500-system differential soundness oracle.
+- `pkg/prover`: Parallel `go/parser` + `go/types` path-sensitive forward analyzer backed by `pkg/smt` for multi-variable linear invariants, IEEE-754 `NaN` branch refinement, sound loop widening, inter-procedural summaries, and concrete counterexamples.
+- `pkg/lockcheck`: Static `sync.Mutex` and `sync.RWMutex` analyzer proving absence of re-entrant lock deadlocks, AB/BA cycles, conditional-defer leaks, `sync.Once.Do` lock hazards, and mismatched unlocks.
 - `pkg/infer`: Parallel automatic contract inference engine (`syubil infer`) and zero-annotation hazard scanner (`SYUBIL001`..`SYUBIL005`).
 - `pkg/bullshit`: High-signal static provers (`SYUBIL006`..`SYUBIL011`) catching resource/goroutine leaks, `unsafe.Slice` & 2-index subslice aliasing, flaky wall-clock test assertions, integer-overflow allocations & unbounded `io.ReadAll`, panic-prone assertions/nil maps/ignored `Close()`, and `//syubil:no_alloc` violations.
-- `pkg/config`: Zero-dependency `syubil.toml` parser with profiles (`strict`, `balanced`, `fast`, `ci`), per-rule severity, `**` glob excludes, path overrides, and deterministic config hashing.
+- `pkg/security`: Static security provers (`SYUBIL012`..`SYUBIL016`) catching path traversal & `Lstat`->`Open` TOCTOU, command/SQL/HTML injection, weak crypto & timing leaks, HTTP DoS timeout traps, and hardcoded secrets.
+- `pkg/concurrency`: Static concurrency provers (`SYUBIL017`..`SYUBIL020`) catching data races, WaitGroup/channel misuse, lock copy-by-value & `defer Unlock` in loops, and timer/handle leaks.
+- `pkg/testengine`: Contract-guided adversarial boundary vector generator (`NaN`, `+/-Inf`, `-0.0`, `MinInt64`/`MaxInt64`, invalid UTF-8) with counterexample shrinking, `*_syubil_gen_test.go` generation, and two-stage static fail-fast + parallel `go test -json` runner with flake detection, timing leaderboard, and JUnit XML output.
+- `pkg/config`: Zero-dependency `syubil.toml` parser with profiles (`strict`, `balanced`, `fast`, `ci`, `security`), all 20 rules, `[test]` config section, `**` glob excludes, path overrides, and deterministic config hashing.
 - `pkg/cache`: Thread-safe SHA-256 content-addressed incremental disk cache (`.syubil-cache`) with atomic writes (`271 ns/op`, `0 allocs/op` on warm cache hits).
 - `pkg/workspace`: Universal multi-module workspace loader (`go.work`, nested `go.mod`, build tags, vendor skip, graceful CGo AST fallback).
-- `pkg/report`: Terminal proof ledger with source snippets, deterministic JSON, GitHub Code Scanning SARIF 2.1.0, GitHub Actions annotations, and incremental baseline filtering.
-- `cmd/syubil`: Standalone CLI wiring `check`, `init`, `baseline`, `prove`, `lockcheck`, and `infer`.
+- `pkg/report`: Terminal proof ledger with snippets, per-rule ASCII summary tables, deterministic JSON, GitHub Code Scanning SARIF 2.1.0, JUnit XML, GitHub Actions annotations, and incremental baseline filtering.
+- `cmd/syubil`: Standalone CLI wiring `check`, `test`, `init`, `baseline`, `prove`, `lockcheck`, and `infer`.
 
 ## Benchmarks
 
@@ -133,14 +169,16 @@ Measured on Linux (`amd64`, AMD Ryzen 5 7600 6-Core Processor, `GOMAXPROCS=2`):
 
 | Benchmark | Result | Scope |
 | :--- | :--- | :--- |
-| `BenchmarkProveSuite` (`pkg/prover`) | **0.37 ms/op** | Full parse, type-check, and proof of 5 functions (`Clamp`, `SafeDiv`, `PrandtlGlauert`, `SumSlice`, `SafeDeref`) |
+| `BenchmarkProveSuite` (`pkg/prover`) | **0.37 ms/op** | Full parse, type-check, and proof of 5 aerospace functions |
 | `BenchmarkOctagonCheck` (`pkg/smt`) | **1.39 us/op** | Strong-closure Octagon DBM feasibility and model extraction |
 | `BenchmarkSimplexCheck` (`pkg/smt`) | **3.08 us/op** | Dual-Simplex multi-variable linear inequality proof |
 | `BenchmarkLockCheck` (`pkg/lockcheck`) | **0.49 ms/op** | Inter-procedural re-entrant lock, cycle, and leak analysis |
 | `BenchmarkInferSample` (`pkg/infer`) | **0.15 ms/op** | Automatic contract inference and hazard detection |
-| `BenchmarkBullshitCheck` (`pkg/bullshit`) | **8.99 us/op** | Static leak, aliasing, overflow, panic, and `no_alloc` provers (`SYUBIL006`..`SYUBIL011`) |
+| `BenchmarkBullshitCheck` (`pkg/bullshit`) | **8.99 us/op** | Static provers (`SYUBIL006`..`SYUBIL011`) |
+| `BenchmarkSecurityCheck` / `ConcurrencyCheck` | **15-18 us/op** | Static security (`SYUBIL012`..`016`) and concurrency (`SYUBIL017`..`020`) provers |
+| `BenchmarkGenerateBoundaryVectors` (`pkg/testengine`) | **4.80 us/op** | Contract-guided adversarial boundary vector synthesis |
 | `BenchmarkCacheHit` (`pkg/cache`) | **271 ns/op** | Content-addressed incremental cache lookup (`0 B/op`, `0 allocs/op`) |
-| 5-Repo Stress Test (`syubil check`, 371 pkgs / 15,530 funcs) | **3.70 s cold / 214 ms warm** | 17.3x warm speedup across CGo, GUI, CAD, EDA, and multi-module repos with 0 crashes |
+| 5-Repo Stress Test (`syubil check --workers 4`, 371 pkgs / 15,530 funcs, all 20 rules) | **4.04 s cold / 225 ms warm** | **18.0x** warm speedup across CGo, GUI, CAD, EDA, and multi-module repos with **0 crashes** |
 
 ## License
 
