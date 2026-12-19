@@ -153,3 +153,87 @@ func TestTemplateRoundTripAndDiscover(t *testing.T) {
 		t.Fatal("ConfigHash did not change after mutating config")
 	}
 }
+
+func TestParseV07Sections(t *testing.T) {
+	raw := `
+profile = "balanced"
+
+[git]
+protected_branches = ["main", "release"]
+allowed_branch_pattern = "^(feat|fix|chore)/[a-z0-9-]+$"
+protected_path_patterns = ["^go\\.mod$", "secret\\.key$"]
+min_reason_length = 16
+placeholder_reasons = ["todo", "wip"]
+require_stamp = true
+stamp_max_age_sec = 3600
+redact_patterns = ["SECRET_[0-9]+"]
+log_archive_dir = ".syubil-logs"
+
+[lineguard]
+max_lines = 800
+extensions = [".go", ".sh"]
+exclude_paths = ["vendor/**"]
+skip_generated = false
+
+[lineguard.overrides]
+"pkg/big.go" = 1200
+
+[[lineguard.override]]
+pattern = "cmd/*.go"
+max_lines = 900
+
+[secrets]
+disable_builtins = false
+disabled_rules = ["hex-private-key"]
+allowlist_paths = ["testdata/**"]
+max_file_size_bytes = 524288
+
+[[secrets.rule]]
+id = "custom-token"
+description = "Custom internal token"
+pattern = "TOK_[A-Z0-9]{16}"
+severity = "error"
+
+[binary_audit]
+timeout_sec = 90
+
+[[binary]]
+name = "cli"
+pkg = "./cmd/syubil"
+trimpath = true
+cgo_enabled = false
+ldflags = "-s -w"
+tags = ["netgo"]
+required_strings = ["syubil"]
+forbidden_strings = ["INTERNAL_DEV_ONLY"]
+forbidden_regexes = ["debug_[0-9]+"]
+check_home_path = true
+
+[[gate.external]]
+name = "doc-check"
+command = "echo"
+args = ["ok"]
+path_regex = "\\.md$"
+modes = ["verify", "full"]
+timeout_sec = 30
+`
+	cfg, err := ParseTOML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseTOML v07: %v", err)
+	}
+	if len(cfg.Git.ProtectedBranches) != 2 || cfg.Git.MinReasonLength != 16 || cfg.Git.StampMaxAgeSec != 3600 {
+		t.Fatalf("unexpected [git]: %+v", cfg.Git)
+	}
+	if cfg.LineGuard.MaxLines != 800 || cfg.LineGuard.SkipGenerated || len(cfg.LineGuard.Overrides) != 2 {
+		t.Fatalf("unexpected [lineguard]: %+v", cfg.LineGuard)
+	}
+	if cfg.Secrets.MaxFileSizeBytes != 524288 || len(cfg.Secrets.CustomRules) != 1 || cfg.Secrets.CustomRules[0].ID != "custom-token" {
+		t.Fatalf("unexpected [secrets]: %+v", cfg.Secrets)
+	}
+	if cfg.BinaryAudit.TimeoutSec != 90 || len(cfg.BinaryAudit.Targets) != 1 || cfg.BinaryAudit.Targets[0].Name != "cli" || cfg.BinaryAudit.Targets[0].CGOEnabled == nil || *cfg.BinaryAudit.Targets[0].CGOEnabled {
+		t.Fatalf("unexpected [binary_audit]: %+v", cfg.BinaryAudit)
+	}
+	if len(cfg.ExternalGates) != 1 || cfg.ExternalGates[0].Name != "doc-check" || cfg.ExternalGates[0].TimeoutSec != 30 {
+		t.Fatalf("unexpected [[gate.external]]: %+v", cfg.ExternalGates)
+	}
+}

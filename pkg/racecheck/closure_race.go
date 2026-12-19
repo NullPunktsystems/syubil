@@ -439,7 +439,7 @@ func (a *funcRaceAnalyzer) handleGoStmt(gs *ast.GoStmt) {
 	a.spawnedCount++
 	a.syncedAfterGo = false
 
-	// Case 1: `go s.Method(...)` — mark struct method as concurrently invoked.
+	// Case 1: `go s.Method(...)` - mark struct method as concurrently invoked.
 	if sel, ok := gs.Call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
 		if id, ok := sel.X.(*ast.Ident); ok {
 			if meta, exists := a.lookupVar(id.Name); exists && meta.kind == kindStruct && meta.structName != "" {

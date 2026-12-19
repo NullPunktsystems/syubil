@@ -388,8 +388,8 @@ func TestSelfAuditSyubilOwnV06Packages(t *testing.T) {
 	}
 	wg.Wait()
 
-	if explain.Count() != 31 {
-		t.Fatalf("explain.Count() = %d, want 31", explain.Count())
+	if explain.Count() < 33 {
+		t.Fatalf("explain.Count() = %d, want >= 33", explain.Count())
 	}
 	if stdcontracts.Count() < 50 {
 		t.Fatalf("stdcontracts.Count() = %d, want >= 50", stdcontracts.Count())

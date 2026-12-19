@@ -105,7 +105,7 @@ func TestSaveLoadDeterministicRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Finding without Snippet — Build should read line 3 from disk.
+	// Finding without Snippet - Build should read line 3 from disk.
 	f := report.Finding{
 		RuleID:   "SYUBIL021",
 		File:     srcFile,

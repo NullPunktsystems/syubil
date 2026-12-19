@@ -451,4 +451,36 @@ replace github.com/acme/core => ../local-core`,
 require github.com/acme/core v1.4.2`,
 		MinimalFix: "Remove local `replace` directives, pin dependencies to immutable versions/SHAs with verified `go.sum` `h1:` hashes, and replace deprecated stdlib imports.",
 	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL032",
+		Title:           "File Line-Count Limit Exceeded",
+		Category:        "hygiene",
+		DefaultSeverity: "error",
+		Summary:         "Flags source files that exceed the configured maximum line count (default 1000 lines), configurable per extension, excluded path, and per-file override.",
+		RootCause:       "Oversized monolithic files degrade reviewability, obscure ownership boundaries, and accumulate tangled state and hidden coupling.",
+		ProofTrace:      "Line-count guard (`pkg/lineguard`) walked configured repository files, skipped excluded paths and binary files, and counted newline-delimited lines against the configured `max_lines` threshold (or per-file override).",
+		BadExample: `// huge_handler.go (1,420 lines)
+// Combines HTTP routing, persistence, serialization, and background workers in one file.`,
+		GoodExample: `// Split cohesive responsibilities into focused files under 1,000 lines:
+// router.go, store.go, codec.go, worker.go`,
+		MinimalFix: "Split the oversized file into cohesive, single-responsibility files below the configured `max_lines` limit, or add an explicit per-file override in `syubil.toml` if justified.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL033",
+		Title:           "Polyglot Secret or Credential Leak",
+		Category:        "security",
+		DefaultSeverity: "error",
+		CWE:             "CWE-798",
+		Summary:         "Flags committed credentials and secrets across polyglot text, config, JSON, YAML, TOML, shell, and Go files (PEM private keys, AWS access keys, GitHub tokens, Bearer/JWT tokens, 64-byte hex private keys, and custom regex rules).",
+		RootCause:       "Hardcoded credentials in configuration files, scripts, or source code persist in git history and grant unauthorized access to infrastructure, APIs, or signing keys.",
+		ProofTrace:      "Polyglot secret scanner (`pkg/secretscan`) scanned non-binary repository files up to `max_file_size_bytes` against high-confidence built-in secret patterns and configured `[[secrets.rule]]` regexes while honoring `allowlist_paths`.",
+		BadExample: `# config.toml
+api_token = "ghp_exampleTokenValueCommittedInRepo"`,
+		GoodExample: `# config.toml
+# Read secrets from environment variables or a secret manager at runtime.
+api_token_env = "SERVICE_API_TOKEN"`,
+		MinimalFix: "Revoke and rotate the exposed credential immediately, remove it from tracked files, and load secrets from environment variables or a secret manager.",
+	})
 }

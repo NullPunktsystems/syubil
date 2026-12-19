@@ -5,18 +5,18 @@
 <h1 align="center">Syubil (슈빌)</h1>
 
 <p align="center">
-  <strong>Ultra-fast, 100% pure-Go static formal contract verifier, 31-rule security/concurrency/performance prover, LSP server, and two-stage test runner.</strong>
+  <strong>Ultra-fast, 100% pure-Go static formal contract verifier, 33-rule security/concurrency/performance prover, Git hook/verify orchestrator, LSP server, and two-stage test runner.</strong>
 </p>
 
 <p align="center">
-  Apache 2.0 &middot; Zero external dependencies &middot; <code>CGO_ENABLED=0</code> &middot; 31 Rules (<code>SYUBIL001</code>..<code>SYUBIL031</code>) &middot; Millisecond build-time proofs
+  Apache 2.0 &middot; Zero external dependencies &middot; <code>CGO_ENABLED=0</code> &middot; 33 Rules (<code>SYUBIL001</code>..<code>SYUBIL033</code>) &middot; Millisecond build-time proofs
 </p>
 
 ---
 
 ## Overview
 
-Syubil (`슈빌`) v0.6.0 mathematically proves Go function contracts across **all possible inputs** at build time without compiling test binaries, forking the Go compiler, or shipping C/C++ solver dependencies. It combines an IEEE-754 interval and exact-rational (`*big.Rat`) Octagon + Dual-Simplex SMT prover, 75 formally audited Go standard-library mathematical contracts, 31 static security/concurrency/performance/hygiene rules (`SYUBIL001`..`SYUBIL031`), an inline JSON-RPC 2.0 LSP server (`syubil lsp`), SMT-seeded fuzz test generation (`syubil fuzz`), content-fingerprinted baselines with auto-ratchet (`syubil baseline`), and a two-stage `syubil test` runner.
+Syubil (`슈빌`) v0.7.0 mathematically proves Go function contracts across **all possible inputs** at build time without compiling test binaries, forking the Go compiler, or shipping C/C++ solver dependencies. It combines an IEEE-754 interval and exact-rational (`*big.Rat`) Octagon + Dual-Simplex SMT prover, 75 formally audited Go standard-library mathematical contracts, 33 static security/concurrency/performance/hygiene rules (`SYUBIL001`..`SYUBIL033`), a parallel `syubil verify` and millisecond fail-closed `syubil hook` (pre-commit/pre-push) engine, compiled binary hygiene auditing (`syubil binary-audit`), parallel native Go fuzz burst execution (`syubil fuzz --run`), an inline JSON-RPC 2.0 LSP server (`syubil lsp`), content-fingerprinted baselines with auto-ratchet (`syubil baseline`), and a two-stage `syubil test` runner.
 
 Standard Go doc comments declare preconditions, postconditions, and safety properties:
 
@@ -71,7 +71,7 @@ Syubil parses standard Go comments prefixed with `//syubil:` (or `//prove:`):
 | `//syubil:no_overflow` | Signed/unsigned integer arithmetic and narrowing casts cannot overflow or truncate. |
 | `//syubil:no_alloc` / `//syubil:zero_alloc` | Function body avoids heap-escaping allocations (`SYUBIL011` / `SYUBIL026`). |
 
-## Full 31-Rule Catalog (`SYUBIL001`..`SYUBIL031`)
+## Full 33-Rule Catalog (`SYUBIL001`..`SYUBIL033`)
 
 See [docs/RULES.md](docs/RULES.md) for detailed root causes, CWE mappings, and bad/good Go examples, or run `syubil explain <RULE_ID>`.
 
@@ -108,6 +108,8 @@ See [docs/RULES.md](docs/RULES.md) for detailed root causes, CWE mappings, and b
 | `SYUBIL029` | SQL / DB | `pkg/sqlcheck` | Dynamic SQL query injection, unclosed `*sql.Rows`, missing `rows.Err()`, unfinalized `*sql.Tx` |
 | `SYUBIL030` | Network / HTTP | `pkg/netcheck` | Default `http.Get`/`DefaultClient` (no timeout), `http.Server` missing timeouts, unbounded `ReadAll`, unclosed `resp.Body` |
 | `SYUBIL031` | Supply Chain | `pkg/depcheck` | Local `replace` in `go.mod`, disallowed CGO/`unsafe`/`go:linkname`, deprecated stdlib, `go.sum` integrity |
+| `SYUBIL032` | Hygiene | `pkg/lineguard` | Configurable per-file line-count limit enforcer (default 1000 lines, extensions, excludes, per-file overrides) |
+| `SYUBIL033` | Security | `pkg/secretscan` | Polyglot non-AST secret scanner (PEM keys, AWS, GitHub tokens, Bearer/JWT, 64B hex keys, custom regexes) |
 
 ## CLI Command Suite
 
@@ -119,16 +121,19 @@ CGO_ENABLED=0 go install github.com/NullPunktsystems/syubil/cmd/syubil@latest
 
 | Command | Purpose |
 | :--- | :--- |
+| `syubil verify [--mode pre-commit\|verify\|full\|release]` | Parallel verification orchestrator (gitguard, lineguard, secretscan, static checks, tests, binary-audit, fuzz burst, external gates) writing `.git/syubil-stamps/<HEAD>.json` on PASS. |
+| `syubil hook <pre-commit\|pre-push>` | Fast Git hooks: staged secret/lineguard/protected-path checks on pre-commit, branch policy + millisecond fail-closed stamp verification on pre-push. |
+| `syubil binary-audit` | Builds configured `[[binary]]` targets to temp files, scans raw bytes for required/forbidden strings and home-path leaks, and cleans up temp binaries. |
 | `syubil check ./...` | Run formal contract proofs + static rules (`--format terminal\|json\|sarif\|junit\|github`, `--baseline`, `--workers`). |
 | `syubil test ./...` | Two-stage runner: static proofs + contract-guided property tests + parallel `go test -race`. |
 | `syubil mutate ./...` | Pure-Go AST mutation testing engine measuring real test suite kill rate. |
 | `syubil diff --base origin/main` | Git-diff scoped verification reporting only new findings on changed lines/functions. |
-| `syubil fuzz ./...` | SMT-seeded native Go `Fuzz*` test generator (`*_syubil_fuzz_test.go`) from `//syubil:requires` boundaries. |
+| `syubil fuzz [--run --fuzztime=2s] ./...` | SMT-seeded native Go `Fuzz*` test generator and bounded parallel native fuzz burst runner (`--run`). |
 | `syubil fix ./...` | Safe AST autofixer (`--dry-run` / `--write`) for NaN clamps, `%w` wrapping, and hygiene fixes. |
 | `syubil watch ./...` | Incremental file-watcher daemon re-verifying changed packages in milliseconds. |
 | `syubil doctor` | Environment, config, toolchain, and cache health diagnostic check. |
 | `syubil lsp` | Zero-dependency JSON-RPC 2.0 LSP server (`publishDiagnostics` + live `PROVED`/`FAILED` contract hover). |
-| `syubil explain <RULE_ID>` | Detailed root cause, proof trace, CWE mapping, and bad/good Go snippets for `SYUBIL001`..`SYUBIL031`. |
+| `syubil explain <RULE_ID>` | Detailed root cause, proof trace, CWE mapping, and bad/good Go snippets for `SYUBIL001`..`SYUBIL033`. |
 | `syubil bench` | Deterministic benchmark regression and allocation-budget gate (Welch t-test + `max_allocs_per_op`). |
 | `syubil cov` | Unified formal-proof + Go `coverprofile` assurance engine with zero-dep SVG badge generation. |
 | `syubil baseline` | Content-fingerprinted `.syubil-baseline.json` manager (`--update`, `--ratchet`). |

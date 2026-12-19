@@ -351,7 +351,7 @@ func (a *funcAnalyzer) walkExpr(e ast.Expr, exitsAfter bool) {
 			a.walkBlock(fl.Body)
 			return false
 		}
-		// Skip sync.Once.Do(func(){...}) — executes at most once.
+		// Skip sync.Once.Do(func(){...}) - executes at most once.
 		if sel, ok := ce.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Do" {
 			return false
 		}

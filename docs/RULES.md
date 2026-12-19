@@ -1,6 +1,6 @@
-# Syubil v0.6.0 Rule Reference (`SYUBIL001`..`SYUBIL031`)
+# Syubil v0.7.0 Rule Reference (`SYUBIL001`..`SYUBIL033`)
 
-This document describes all 31 verification and static-analysis rules built into Syubil (`CGO_ENABLED=0`, zero external dependencies). Run `syubil explain <RULE_ID>` from the CLI for interactive terminal or JSON details, including bad/good Go snippets.
+This document describes all 33 verification and static-analysis rules built into Syubil (`CGO_ENABLED=0`, zero external dependencies). Run `syubil explain <RULE_ID>` from the CLI for interactive terminal or JSON details, including bad/good Go snippets.
 
 ## 1. Formal Math & Memory Safety (`SYUBIL001`..`SYUBIL005`)
 
@@ -70,3 +70,5 @@ Powered by `pkg/lockcheck` and `pkg/concurrency`.
 | `SYUBIL029` | `pkg/sqlcheck` | CWE-89 / CWE-404 | Dynamic string concat or `fmt.Sprintf` passed to `Query`/`Exec`/`QueryRow`/`Prepare`, unclosed `*sql.Rows`, missing `rows.Err()` after `for rows.Next()`, and `*sql.Tx` without `defer tx.Rollback()`. | Use parameterized queries (`$1`/`?`), `defer rows.Close()`, check `rows.Err()`, and `defer tx.Rollback()`. |
 | `SYUBIL030` | `pkg/netcheck` | CWE-400 / CWE-404 | `http.Get`/`Post`/`DefaultClient` (infinite timeout), `&http.Server{}` missing `ReadHeaderTimeout`/`ReadTimeout`, `http.ListenAndServe*`, unbounded `io.ReadAll(r.Body)`/`resp.Body`, and missing `resp.Body.Close()`. | Configure explicit `*http.Client{Timeout: ...}` and `*http.Server{ReadHeaderTimeout: ...}`, bound reads with `MaxBytesReader`/`LimitReader`, and `defer resp.Body.Close()`. |
 | `SYUBIL031` | `pkg/depcheck` | CWE-829 / CWE-1104 | Local path `replace` in `go.mod`, disallowed `import "C"` / `unsafe` / `//go:linkname`, deprecated `io/ioutil` or `math/rand.Seed`, `golang.org/x/exp` drift, and `go.sum` hash integrity issues. | Pin pushed remote versions (`0` local `replace`), restrict CGO/`unsafe` to allowlisted packages, and migrate off deprecated stdlib APIs. |
+| `SYUBIL032` | `pkg/lineguard` | - | Source files exceeding configured maximum line count (default 1000 lines) across configured extensions, exclusions, and per-file overrides. | Split oversized files into focused single-responsibility files below `max_lines` or configure an explicit per-file override in `syubil.toml`. |
+| `SYUBIL033` | `pkg/secretscan` | CWE-798 | Polyglot non-AST credentials and secrets across text, config, JSON, YAML, TOML, shell, and Go files (PEM keys, AWS `AKIA*`, GitHub `ghp_`/`github_pat_`, Bearer/JWT, 64B hex keys, custom `[[secrets.rule]]` regexes). | Revoke and rotate exposed credentials immediately, remove them from tracked files, and load secrets from environment variables or a secret manager. |

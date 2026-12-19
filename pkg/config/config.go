@@ -12,6 +12,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/NullPunktsystems/syubil/pkg/elfcheck"
+	"github.com/NullPunktsystems/syubil/pkg/extgate"
+	"github.com/NullPunktsystems/syubil/pkg/gitguard"
+	"github.com/NullPunktsystems/syubil/pkg/lineguard"
+	"github.com/NullPunktsystems/syubil/pkg/secretscan"
 )
 
 // AllRuleIDs lists all built-in Syubil rule identifiers in canonical order.
@@ -47,6 +53,8 @@ var AllRuleIDs = []string{
 	"SYUBIL029", // SQL injection & DB resource safety (rows.Close, rows.Err, tx.Rollback)
 	"SYUBIL030", // HTTP/network hardening (timeouts, bounded body reads, resp.Body.Close)
 	"SYUBIL031", // Supply-chain & module hygiene (local replace, CGO/unsafe/linkname, deprecated imports, go.sum)
+	"SYUBIL032", // File line-count limit enforcer (lineguard)
+	"SYUBIL033", // Polyglot non-AST secret & credential scanner (secretscan)
 }
 
 // TestConfig configures `syubil test` execution behavior.
@@ -82,8 +90,13 @@ type Config struct {
 	IncludeTests bool                  `json:"include_tests"`
 	Exclude      []string              `json:"exclude,omitempty"`
 	Rules        map[string]RuleConfig `json:"rules"`
-	Overrides    []Override            `json:"overrides,omitempty"`
-	Test         TestConfig            `json:"test"`
+	Overrides     []Override             `json:"overrides,omitempty"`
+	Test          TestConfig             `json:"test"`
+	Git           gitguard.Config        `json:"git"`
+	LineGuard     lineguard.Config       `json:"lineguard"`
+	Secrets       secretscan.Config      `json:"secrets"`
+	BinaryAudit   elfcheck.Config        `json:"binary_audit"`
+	ExternalGates []extgate.ExternalGate `json:"external_gates,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -121,6 +134,9 @@ func ForProfile(profile string) (*Config, error) {
 			Proptest:       true,
 			FailFastStatic: true,
 		},
+		Git:       gitguard.DefaultConfig(),
+		LineGuard: lineguard.DefaultConfig(),
+		Secrets:   secretscan.DefaultConfig(),
 	}
 
 	switch name {
@@ -131,7 +147,7 @@ func ForProfile(profile string) (*Config, error) {
 			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005",
 				"SYUBIL007", "SYUBIL009", "SYUBIL011",
 				"SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL016",
-				"SYUBIL018", "SYUBIL019":
+				"SYUBIL018", "SYUBIL019", "SYUBIL033":
 				sev = "error"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -170,7 +186,7 @@ func ForProfile(profile string) (*Config, error) {
 			switch id {
 			case "SYUBIL009", "SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016",
 				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020",
-				"SYUBIL027", "SYUBIL029", "SYUBIL030", "SYUBIL031":
+				"SYUBIL027", "SYUBIL029", "SYUBIL030", "SYUBIL031", "SYUBIL033":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
 			case "SYUBIL008":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(false), Severity: "off"}
@@ -266,6 +282,14 @@ func (c *Config) Validate() error {
 			if err := validateSeverity(fmt.Sprintf("override[%d].%s", i, id), rc.Severity); err != nil {
 				return err
 			}
+		}
+	}
+	if err := c.Git.Validate(); err != nil {
+		return err
+	}
+	for _, g := range c.ExternalGates {
+		if err := extgate.ValidateGate(g); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -436,6 +460,31 @@ SYUBIL028 = { enabled = true, severity = "warning" } # Public API breaking-chang
 SYUBIL029 = { enabled = true, severity = "error" }   # SQL injection & DB resource safety
 SYUBIL030 = { enabled = true, severity = "error" }   # HTTP/network hardening
 SYUBIL031 = { enabled = true, severity = "error" }   # Supply-chain & module hygiene
+SYUBIL032 = { enabled = true, severity = "warning" } # File line-count limit (lineguard)
+SYUBIL033 = { enabled = true, severity = "error" }   # Polyglot secret & credential scanner
+
+# Example Git guard, lineguard, secrets, binary-audit, and external gate sections:
+# [git]
+# protected_branches = ["main", "master"]
+# require_stamp = true
+#
+# [lineguard]
+# max_lines = 1000
+# extensions = [".go"]
+#
+# [[binary]]
+# name = "cli"
+# pkg = "./cmd/mycli"
+# trimpath = true
+# check_home_path = true
+#
+# [[gate.external]]
+# name = "lint-docs"
+# command = "python3"
+# args = ["scripts/check_docs.py"]
+# path_regex = "\\.md$"
+# modes = ["verify", "full", "release"]
+# timeout_sec = 60
 
 # Example path-scoped override:
 # [[override]]

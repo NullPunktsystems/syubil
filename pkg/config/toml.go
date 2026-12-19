@@ -40,6 +40,7 @@ func ParseTOML(data []byte) (*Config, error) {
 
 	section := ""
 	curOverride := -1
+	v07 := &v07ParseState{}
 
 	for i := 0; i < len(lines); i++ {
 		lineNum := i + 1
@@ -48,15 +49,21 @@ func ParseTOML(data []byte) (*Config, error) {
 			continue
 		}
 
-		// Handle [[override]] array-of-tables header.
+		// Handle [[...]] array-of-tables headers.
 		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
 			name := strings.TrimSpace(line[2 : len(line)-2])
-			if name != "override" && name != "overrides" {
-				return nil, fmt.Errorf("line %d: unknown array table [[%s]]", lineNum, name)
+			switch name {
+			case "override", "overrides":
+				cfg.Overrides = append(cfg.Overrides, Override{Rules: make(map[string]RuleConfig)})
+				curOverride = len(cfg.Overrides) - 1
+				section = "override"
+			default:
+				if nextSec, ok := v07.beginArrayTable(cfg, name); ok {
+					section = nextSec
+				} else {
+					return nil, fmt.Errorf("line %d: unknown array table [[%s]]", lineNum, name)
+				}
 			}
-			cfg.Overrides = append(cfg.Overrides, Override{Rules: make(map[string]RuleConfig)})
-			curOverride = len(cfg.Overrides) - 1
-			section = "override"
 			continue
 		}
 
@@ -89,7 +96,7 @@ func ParseTOML(data []byte) (*Config, error) {
 			}
 		}
 
-		if err := applyTOMLKey(cfg, section, curOverride, key, val, lineNum); err != nil {
+		if err := applyTOMLKey(cfg, section, curOverride, v07, key, val, lineNum); err != nil {
 			return nil, err
 		}
 	}
@@ -100,7 +107,7 @@ func ParseTOML(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
-func applyTOMLKey(cfg *Config, section string, curOverride int, key, val string, lineNum int) error {
+func applyTOMLKey(cfg *Config, section string, curOverride int, v07 *v07ParseState, key, val string, lineNum int) error {
 	switch {
 	case section == "":
 		return applyRootKey(cfg, key, val, lineNum)
@@ -150,6 +157,9 @@ func applyTOMLKey(cfg *Config, section string, curOverride int, key, val string,
 			return nil
 		}
 	default:
+		if handled, err := applyV07SectionKey(cfg, section, v07, key, val, lineNum); handled {
+			return err
+		}
 		return fmt.Errorf("line %d: unknown section [%s]", lineNum, section)
 	}
 }

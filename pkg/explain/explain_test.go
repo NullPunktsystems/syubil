@@ -8,16 +8,16 @@ import (
 	"testing"
 )
 
-func TestAll31RulesCompleteAndFormatted(t *testing.T) {
-	if got := Count(); got != 31 {
-		t.Fatalf("expected 31 documented rules (SYUBIL001..SYUBIL031), got %d", got)
+func TestAll33RulesCompleteAndFormatted(t *testing.T) {
+	if got := Count(); got != 33 {
+		t.Fatalf("expected 33 documented rules (SYUBIL001..SYUBIL033), got %d", got)
 	}
 	all := All()
-	if len(all) != 31 {
-		t.Fatalf("All() len = %d, want 31", len(all))
+	if len(all) != 33 {
+		t.Fatalf("All() len = %d, want 33", len(all))
 	}
 
-	for i := 1; i <= 31; i++ {
+	for i := 1; i <= 33; i++ {
 		wantID := fmt.Sprintf("SYUBIL%03d", i)
 		if all[i-1].ID != wantID {
 			t.Errorf("All()[%d].ID = %q, want %q", i-1, all[i-1].ID, wantID)
@@ -68,6 +68,10 @@ func TestNormalizeAndLookupVariants(t *testing.T) {
 		"syubil030": "SYUBIL030",
 		"31":        "SYUBIL031",
 		"syubil031": "SYUBIL031",
+		"32":        "SYUBIL032",
+		"syubil032": "SYUBIL032",
+		"33":        "SYUBIL033",
+		"syubil033": "SYUBIL033",
 	}
 	for in, want := range cases {
 		doc, ok := Lookup(in)
@@ -80,7 +84,7 @@ func TestNormalizeAndLookupVariants(t *testing.T) {
 	}
 
 	listTerm := FormatListTerminal()
-	if !strings.Contains(listTerm, "SYUBIL001") || !strings.Contains(listTerm, "SYUBIL031") {
+	if !strings.Contains(listTerm, "SYUBIL001") || !strings.Contains(listTerm, "SYUBIL033") {
 		t.Error("FormatListTerminal missing boundary rules")
 	}
 	listJSON, err := FormatListJSON()
@@ -88,7 +92,7 @@ func TestNormalizeAndLookupVariants(t *testing.T) {
 		t.Fatalf("FormatListJSON: %v", err)
 	}
 	var parsed []RuleDoc
-	if err := json.Unmarshal(listJSON, &parsed); err != nil || len(parsed) != 31 {
+	if err := json.Unmarshal(listJSON, &parsed); err != nil || len(parsed) != 33 {
 		t.Fatalf("FormatListJSON round-trip failed: len=%d err=%v", len(parsed), err)
 	}
 }
@@ -99,7 +103,7 @@ func TestExplainConcurrentReads(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 1; i <= 31; i++ {
+			for i := 1; i <= 33; i++ {
 				doc, ok := Lookup(fmt.Sprintf("%d", i))
 				if !ok {
 					t.Errorf("goroutine %d failed lookup %d", id, i)

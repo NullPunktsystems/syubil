@@ -451,7 +451,7 @@ func renderFuncHover(fi funcHoverInfo) string {
 			status = "FAILED"
 		}
 	}
-	fmt.Fprintf(&b, "### Syubil Verification: `%s` — **%s** (%d checks)\n", fi.name, status, checks)
+	fmt.Fprintf(&b, "### Syubil Verification: `%s` - **%s** (%d checks)\n", fi.name, status, checks)
 
 	if fi.fc != nil && len(fi.fc.Directives) > 0 {
 		b.WriteString("\n**Contracts:**\n")
