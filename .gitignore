@@ -1,0 +1,14 @@
+# Binaries
+/syubil
+*.exe
+*.test
+*.out
+
+# Coverage & profiles
+coverage.txt
+*.prof
+
+# Nix
+result
+result-*
+.direnv/
