@@ -2,6 +2,7 @@ package infer
 
 import (
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -137,6 +138,13 @@ func analyzeOneFile(path string, src any) (singleFileResult, error) {
 		return singleFileResult{}, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return analyzeASTFile(fset, file, path), nil
+}
+
+// AnalyzeParsedFile runs contract inference and hazard detection directly on
+// an already-parsed Go AST without re-reading or re-parsing the source file.
+func AnalyzeParsedFile(fset *token.FileSet, file *ast.File, path string) ([]FuncSummary, []Hazard) {
+	res := analyzeASTFile(fset, file, path)
+	return res.summaries, res.hazards
 }
 
 func collectGoFiles(paths []string, includeTests bool) ([]string, error) {

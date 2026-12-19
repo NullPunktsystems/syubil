@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NullPunktsystems/syubil/pkg/cache"
 	"github.com/NullPunktsystems/syubil/pkg/contract"
 )
 
@@ -35,14 +36,18 @@ func VerifySource(filename, src string) (*Report, error) {
 
 // VerifyDir verifies all non-test Go files in a single directory.
 func VerifyDir(dir string) (*PackageResult, error) {
+	return VerifyDirCached(dir, nil, "")
+}
+
+// VerifyDirCached verifies all non-test Go files in dir, using store (when
+// enabled) to return cached PackageResult entries on identical file contents.
+func VerifyDirCached(dir string, store *cache.Store, configHash string) (*PackageResult, error) {
 	start := time.Now()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read dir %s: %w", dir, err)
 	}
-	fset := token.NewFileSet()
-	var files []*ast.File
-	pkgName := ""
+	var goNames []string
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -51,8 +56,40 @@ func VerifyDir(dir string) (*PackageResult, error) {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
+		goNames = append(goNames, name)
+	}
+	if len(goNames) == 0 {
+		return &PackageResult{PkgPath: dir, Dir: dir, Duration: time.Since(start)}, nil
+	}
+
+	var cacheKey string
+	fileBytes := make(map[string][]byte, len(goNames))
+	if store != nil && store.Enabled() {
+		for _, name := range goNames {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", filepath.Join(dir, name), err)
+			}
+			fileBytes[name] = data
+		}
+		cacheKey = cache.KeyForPackage(fileBytes, configHash)
+		var cached PackageResult
+		if store.Get(cacheKey, &cached) {
+			cached.Duration = time.Since(start)
+			return &cached, nil
+		}
+	}
+
+	fset := token.NewFileSet()
+	var files []*ast.File
+	pkgName := ""
+	for _, name := range goNames {
 		full := filepath.Join(dir, name)
-		f, err := parser.ParseFile(fset, full, nil, parser.ParseComments)
+		var src any
+		if b, ok := fileBytes[name]; ok {
+			src = b
+		}
+		f, err := parser.ParseFile(fset, full, src, parser.ParseComments)
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", full, err)
 		}
@@ -68,6 +105,9 @@ func VerifyDir(dir string) (*PackageResult, error) {
 	}
 	res := verifyParsedFiles(fset, pkgName, dir, files)
 	res.Duration = time.Since(start)
+	if cacheKey != "" {
+		_ = store.Put(cacheKey, res)
+	}
 	return &res, nil
 }
 
@@ -75,6 +115,13 @@ func VerifyDir(dir string) (*PackageResult, error) {
 // directory paths, or individual ".go" files) relative to workDir and verifies
 // all matched packages in parallel.
 func VerifyPackages(patterns []string, workDir string) (*Report, error) {
+	return VerifyPackagesCached(patterns, workDir, nil, "")
+}
+
+// VerifyPackagesCached behaves like VerifyPackages, consulting store (when
+// non-nil and enabled) keyed by SHA-256 of each package's file contents +
+// configHash so repeat verification skips unchanged packages.
+func VerifyPackagesCached(patterns []string, workDir string, store *cache.Store, configHash string) (*Report, error) {
 	start := time.Now()
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
@@ -143,7 +190,7 @@ func VerifyPackages(patterns []string, workDir string) (*Report, error) {
 						results[idx] = rep.Packages[0]
 					}
 				} else {
-					res, err := VerifyDir(j.dir)
+					res, err := VerifyDirCached(j.dir, store, configHash)
 					if err != nil {
 						errs[idx] = err
 						continue

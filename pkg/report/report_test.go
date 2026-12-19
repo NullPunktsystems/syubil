@@ -201,3 +201,42 @@ func TestSARIF210Export(t *testing.T) {
 		t.Fatalf("expected counterexample in SARIF message, got %q", res1.Message.Text)
 	}
 }
+
+func TestGitHubActionsAndBaseline(t *testing.T) {
+	r := sampleReport("/repo/pkg/a.go", "/repo/pkg/b.go")
+	var gha bytes.Buffer
+	if err := WriteGitHubActions(&gha, r, "/repo"); err != nil {
+		t.Fatalf("WriteGitHubActions error: %v", err)
+	}
+	out := gha.String()
+	if !strings.Contains(out, "::error file=pkg/b.go,line=3,col=2,title=SYUBIL-CONTRACT Clamp::") {
+		t.Fatalf("missing GHA error line:\n%s", out)
+	}
+	if !strings.Contains(out, "::warning file=pkg/a.go,line=5,col=12,title=SYUBIL001 MachRatio::") {
+		t.Fatalf("missing GHA warning line:\n%s", out)
+	}
+
+	b := BuildBaseline(r, "/repo")
+	if len(b.Entries) != 2 {
+		t.Fatalf("expected 2 baseline entries, got %d", len(b.Entries))
+	}
+	path := filepath.Join(t.TempDir(), "baseline.json")
+	var buf bytes.Buffer
+	if err := WriteBaseline(&buf, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suppressed := r.FilterBaseline(loaded, "/repo")
+	if suppressed != 2 {
+		t.Fatalf("expected 2 suppressed findings, got %d", suppressed)
+	}
+	if r.Summary.Failed != 0 || r.Summary.Warnings != 0 || r.Summary.Proved != 1 {
+		t.Fatalf("unexpected post-baseline summary: %+v", r.Summary)
+	}
+}

@@ -260,6 +260,12 @@ var ruleDescriptions = map[string]string{
 	"SYUBIL003":       "Potential NaN bypass in floating-point clamp without math.IsNaN guard",
 	"SYUBIL004":       "Potential slice or array index out of bounds without length guard",
 	"SYUBIL005":       "Potential nil pointer dereference without nil check",
+	"SYUBIL006":       "Potential resource, context cancel, ticker, or goroutine leak",
+	"SYUBIL007":       "Unsafe slice length/alignment overflow or backing-array aliasing on append",
+	"SYUBIL008":       "Flaky wall-clock sleep or latency assertion in non-benchmark test",
+	"SYUBIL009":       "Integer overflow in allocation size or unbounded io.ReadAll on untrusted stream",
+	"SYUBIL010":       "Panic-prone unchecked type assertion, nil map write, or ignored Close/Write error",
+	"SYUBIL011":       "Heap allocation inside function annotated with //syubil:no_alloc",
 	"SYUBIL-CONTRACT": "Formal contract obligation (requires/ensures/safety invariant)",
 	"SYUBIL-DEADLOCK": "Potential mutex re-entrancy, lock-order cycle, or lock leak",
 }

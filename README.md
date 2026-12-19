@@ -75,23 +75,24 @@ CGO_ENABLED=0 go build ./cmd/syubil
 nix develop --command env CGO_ENABLED=0 go build ./cmd/syubil
 ```
 
-Run Syubil on your packages:
+Run Syubil on any Go project (single-module, `go.work`, or nested multi-module trees):
 
 ```bash
-# Verify formal contracts across all packages
-./syubil ./...
+# Generate a starter syubil.toml configuration file
+./syubil init
 
-# Verbose proof ledger
+# Unified parallel cached check (contracts + SMT + deadlocks + hazards + leaks/overflows)
+./syubil check ./...
+./syubil check --profile strict --sarif ./... > syubil.sarif
+./syubil check --profile ci --github-actions ./...
+
+# Adopt incrementally on legacy repos with a deterministic baseline
+./syubil baseline --out .syubil-baseline.json ./...
+./syubil check --baseline .syubil-baseline.json ./...
+
+# Focused subcommands
 ./syubil -v ./examples/aerospace
-
-# Machine-readable JSON or GitHub Code Scanning SARIF 2.1.0
-./syubil -json ./...
-./syubil -sarif ./... > syubil.sarif
-
-# Static deadlock and lock-leak prover (sync.Mutex & sync.RWMutex)
 ./syubil lockcheck ./...
-
-# Automatic contract inference and zero-annotation hazard scan
 ./syubil infer ./...
 ```
 
@@ -115,12 +116,16 @@ Every package is 100% pure Go with zero third-party dependencies:
 
 - `pkg/contract`: Lexer, recursive-descent expression parser (with chained comparisons and implication), Go AST doc-comment extractor, crisp diagnostics, and `FuzzParse`.
 - `pkg/domain`: Conservative IEEE-754 `FloatInterval` (`[Min, Max]`, `ExclZero`, `MayNaN`, `MayPosInf`, `MayNegInf`), overflow-safe `IntInterval`, `Nullability`, and symbolic Relational Ordering Graph (`RelGraph`) for proving symbolic invariants like `lo <= hi => lo <= result <= hi` and `0 <= i < len(s)`.
-- `pkg/prover`: Parallel `go/parser` + `go/types` path-sensitive forward analyzer with IEEE-754 branch refinement, counted `for` and `range` loop-bound proofs, `math.*` domain checks, inter-procedural contract summaries, and concrete counterexample synthesis.
-- `pkg/smt`: Exact rational arithmetic, Miné strong-closure Octagon DBM (`±x ± y <= c`), and Dutertre-de Moura Dual-Simplex linear inequality solver with incremental `Push`/`Pop` scopes and concrete model extraction.
+- `pkg/prover`: Parallel `go/parser` + `go/types` path-sensitive forward analyzer backed by `pkg/smt` for multi-variable linear arithmetic (`x + y <= max`, `offset + n <= len(buf)`, `lerp in [a, b]`), IEEE-754 branch refinement, counted `for`/`range` loop-bound proofs, inter-procedural summaries, and concrete counterexample synthesis.
+- `pkg/smt`: Exact rational arithmetic, Miné strong-closure Octagon DBM (`+-x +- y <= c`), and Dutertre-de Moura Dual-Simplex linear inequality solver with incremental `Push`/`Pop` scopes and concrete model extraction.
 - `pkg/lockcheck`: Static `sync.Mutex` and `sync.RWMutex` analyzer proving absence of intra- and inter-procedural re-entrant lock deadlocks, AB/BA lock-order cycles, leaked locks on early returns, and mismatched unlocks.
 - `pkg/infer`: Parallel automatic contract inference engine (`syubil infer`) and zero-annotation hazard scanner (`SYUBIL001`..`SYUBIL005`).
-- `pkg/report`: Terminal proof ledger with source snippets, deterministic JSON, and GitHub Code Scanning SARIF 2.1.0 exporter.
-- `cmd/syubil`: Fast standalone CLI wiring `prove`, `lockcheck`, and `infer`.
+- `pkg/bullshit`: High-signal static provers (`SYUBIL006`..`SYUBIL011`) catching resource/goroutine leaks, `unsafe.Slice` & 2-index subslice aliasing, flaky wall-clock test assertions, integer-overflow allocations & unbounded `io.ReadAll`, panic-prone assertions/nil maps/ignored `Close()`, and `//syubil:no_alloc` violations.
+- `pkg/config`: Zero-dependency `syubil.toml` parser with profiles (`strict`, `balanced`, `fast`, `ci`), per-rule severity, `**` glob excludes, path overrides, and deterministic config hashing.
+- `pkg/cache`: Thread-safe SHA-256 content-addressed incremental disk cache (`.syubil-cache`) with atomic writes (`271 ns/op`, `0 allocs/op` on warm cache hits).
+- `pkg/workspace`: Universal multi-module workspace loader (`go.work`, nested `go.mod`, build tags, vendor skip, graceful CGo AST fallback).
+- `pkg/report`: Terminal proof ledger with source snippets, deterministic JSON, GitHub Code Scanning SARIF 2.1.0, GitHub Actions annotations, and incremental baseline filtering.
+- `cmd/syubil`: Standalone CLI wiring `check`, `init`, `baseline`, `prove`, `lockcheck`, and `infer`.
 
 ## Benchmarks
 
@@ -133,6 +138,9 @@ Measured on Linux (`amd64`, AMD Ryzen 5 7600 6-Core Processor, `GOMAXPROCS=2`):
 | `BenchmarkSimplexCheck` (`pkg/smt`) | **3.08 us/op** | Dual-Simplex multi-variable linear inequality proof |
 | `BenchmarkLockCheck` (`pkg/lockcheck`) | **0.49 ms/op** | Inter-procedural re-entrant lock, cycle, and leak analysis |
 | `BenchmarkInferSample` (`pkg/infer`) | **0.15 ms/op** | Automatic contract inference and hazard detection |
+| `BenchmarkBullshitCheck` (`pkg/bullshit`) | **8.99 us/op** | Static leak, aliasing, overflow, panic, and `no_alloc` provers (`SYUBIL006`..`SYUBIL011`) |
+| `BenchmarkCacheHit` (`pkg/cache`) | **271 ns/op** | Content-addressed incremental cache lookup (`0 B/op`, `0 allocs/op`) |
+| 5-Repo Stress Test (`syubil check`, 371 pkgs / 15,530 funcs) | **3.70 s cold / 214 ms warm** | 17.3x warm speedup across CGo, GUI, CAD, EDA, and multi-module repos with 0 crashes |
 
 ## License
 

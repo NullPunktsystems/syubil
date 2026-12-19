@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/NullPunktsystems/syubil/pkg/domain"
+	"github.com/NullPunktsystems/syubil/pkg/smt"
 )
 
 const maxLoopWideningIters = 4
@@ -86,6 +87,7 @@ func (a *funcAnalyzer) seedEntryState() *domain.State {
 	// Apply //syubil:requires preconditions.
 	for _, req := range a.fc.Requires {
 		AssumeContractExpr(st, req.Expr, true)
+		a.linearFacts = append(a.linearFacts, extractContractLinearConstraints(req.Expr)...)
 	}
 	return st
 }
@@ -225,8 +227,12 @@ func (a *funcAnalyzer) walkAssignStmt(st *domain.State, as *ast.AssignStmt) *dom
 			}
 			if i < len(vals) {
 				a.bindVar(st, id.Name, vals[i])
+				if i < len(as.Rhs) {
+					a.linearFacts = tryBindLinearAssignment(st, a.linearFacts, id.Name, as.Rhs[i])
+				}
 			} else {
 				st.Rels.Kill(id.Name)
+				a.linearFacts = killSMTVar(a.linearFacts, id.Name)
 			}
 		}
 	case token.ADD_ASSIGN, token.SUB_ASSIGN, token.MUL_ASSIGN, token.QUO_ASSIGN:
@@ -326,13 +332,17 @@ func (a *funcAnalyzer) walkIfStmt(st *domain.State, ifs *ast.IfStmt) *domain.Sta
 	thenSt := a.refineGoCond(cur.Clone(), ifs.Cond, true)
 	elseSt := a.refineGoCond(cur.Clone(), ifs.Cond, false)
 
+	savedFacts := append([]smt.Constraint(nil), a.linearFacts...)
 	thenOut := a.walkBlock(thenSt, ifs.Body)
+
+	a.linearFacts = append([]smt.Constraint(nil), savedFacts...)
 	var elseOut *domain.State
 	if ifs.Else != nil {
 		elseOut = a.walkStmt(elseSt, ifs.Else)
 	} else {
 		elseOut = elseSt
 	}
+	a.linearFacts = savedFacts
 	return thenOut.Join(elseOut)
 }
 
@@ -502,6 +512,7 @@ func (a *funcAnalyzer) walkReturnStmt(st *domain.State, ret *ast.ReturnStmt) {
 		return
 	}
 	retSt := st.Clone()
+	retFacts := append([]smt.Constraint(nil), a.linearFacts...)
 
 	if len(ret.Results) > 0 {
 		for idx, expr := range ret.Results {
@@ -521,9 +532,11 @@ func (a *funcAnalyzer) walkReturnStmt(st *domain.State, ret *ast.ReturnStmt) {
 			// Bind canonical "result" (and named return if present).
 			if idx == 0 {
 				a.bindVar(retSt, "result", val)
+				retFacts = tryBindLinearAssignment(retSt, retFacts, "result", expr)
 			}
 			if idx < len(a.resultNames) && a.resultNames[idx] != "" && a.resultNames[idx] != "result" {
 				a.bindVar(retSt, a.resultNames[idx], val)
+				retFacts = tryBindLinearAssignment(retSt, retFacts, a.resultNames[idx], expr)
 			}
 		}
 	} else if len(a.resultNames) > 0 {
@@ -543,13 +556,17 @@ func (a *funcAnalyzer) walkReturnStmt(st *domain.State, ret *ast.ReturnStmt) {
 		}
 	}
 
-	a.checkPostconditions(ret.Pos(), retSt)
+	a.checkPostconditionsWithFacts(ret.Pos(), retSt, retFacts)
 }
 
 func (a *funcAnalyzer) checkPostconditions(pos token.Pos, retSt *domain.State) {
+	a.checkPostconditionsWithFacts(pos, retSt, a.linearFacts)
+}
+
+func (a *funcAnalyzer) checkPostconditionsWithFacts(pos token.Pos, retSt *domain.State, facts []smt.Constraint) {
 	for _, ens := range a.fc.Ensures {
 		a.checks++
-		if ok, reason, w := CheckContractExpr(retSt, ens.Expr); !ok {
+		if ok, reason, w := checkContractWithSMT(retSt, facts, ens.Expr); !ok {
 			a.addFinding(pos, "ensures", fmt.Sprintf("postcondition %s not proved: %s", ens.Expr, reason), w)
 		}
 	}

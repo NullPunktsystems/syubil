@@ -1,0 +1,375 @@
+// Package config implements zero-dependency syubil.toml configuration loading,
+// verification profiles, per-rule overrides, glob exclusions, and deterministic
+// config hashing for incremental caching.
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// AllRuleIDs lists all built-in Syubil rule identifiers in canonical order.
+var AllRuleIDs = []string{
+	"SYUBIL001", // Division by zero
+	"SYUBIL002", // Math domain violation (Sqrt, Acos, Asin, Log)
+	"SYUBIL003", // NaN-bypass clamp
+	"SYUBIL004", // Slice out-of-bounds
+	"SYUBIL005", // Nil pointer dereference
+	"SYUBIL006", // Resource / goroutine leak
+	"SYUBIL007", // Unsafe slice / backing-array aliasing
+	"SYUBIL008", // Flaky wall-clock test assertion / sleep
+	"SYUBIL009", // Integer overflow / unbounded allocation / zip-bomb
+	"SYUBIL010", // Panic-prone unchecked assertion / nil-map write / ignored close
+	"SYUBIL011", // Static //syubil:no_alloc violation
+}
+
+// RuleConfig configures a single rule's enablement and severity.
+type RuleConfig struct {
+	Enabled  *bool  `json:"enabled,omitempty"`
+	Severity string `json:"severity,omitempty"` // "error", "warning", "note", "off"
+}
+
+// Override applies path-scoped exclusions or rule adjustments.
+type Override struct {
+	Paths   []string              `json:"paths"`
+	Exclude bool                  `json:"exclude,omitempty"`
+	Rules   map[string]RuleConfig `json:"rules,omitempty"`
+}
+
+// Config is the complete Syubil verification configuration.
+type Config struct {
+	Profile      string                `json:"profile"`
+	MaxWorkers   int                   `json:"max_workers"`
+	TimeoutMS    int                   `json:"timeout_ms"`
+	CacheDir     string                `json:"cache_dir"`
+	NoCache      bool                  `json:"no_cache"`
+	Baseline     string                `json:"baseline,omitempty"`
+	FailOn       string                `json:"fail_on"` // "error" or "warning"
+	IncludeTests bool                  `json:"include_tests"`
+	Exclude      []string              `json:"exclude,omitempty"`
+	Rules        map[string]RuleConfig `json:"rules"`
+	Overrides    []Override            `json:"overrides,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// DefaultConfig returns the "balanced" profile configuration.
+func DefaultConfig() *Config {
+	cfg, _ := ForProfile("balanced")
+	return cfg
+}
+
+// ForProfile returns a pre-tuned configuration for one of:
+// "strict", "balanced", "fast", or "ci".
+func ForProfile(profile string) (*Config, error) {
+	name := strings.ToLower(strings.TrimSpace(profile))
+	if name == "" {
+		name = "balanced"
+	}
+
+	cfg := &Config{
+		Profile:    name,
+		MaxWorkers: 0, // 0 = runtime.GOMAXPROCS(0)
+		TimeoutMS:  30000,
+		CacheDir:   ".syubil-cache",
+		FailOn:     "error",
+		Exclude: []string{
+			"vendor/**",
+			"testdata/**",
+			"**/*.pb.go",
+			"**/*_gen.go",
+		},
+		Rules: make(map[string]RuleConfig, len(AllRuleIDs)),
+	}
+
+	switch name {
+	case "balanced":
+		for _, id := range AllRuleIDs {
+			sev := "warning"
+			switch id {
+			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005", "SYUBIL007", "SYUBIL009", "SYUBIL011":
+				sev = "error"
+			}
+			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
+		}
+	case "strict":
+		cfg.FailOn = "warning"
+		cfg.IncludeTests = true
+		for _, id := range AllRuleIDs {
+			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
+		}
+	case "fast":
+		cfg.TimeoutMS = 5000
+		for _, id := range AllRuleIDs {
+			enabled := id == "SYUBIL001" || id == "SYUBIL002" || id == "SYUBIL003" || id == "SYUBIL004" || id == "SYUBIL005"
+			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(enabled), Severity: "error"}
+		}
+	case "ci":
+		cfg.FailOn = "error"
+		cfg.IncludeTests = true
+		cfg.TimeoutMS = 60000
+		for _, id := range AllRuleIDs {
+			sev := "error"
+			if id == "SYUBIL008" || id == "SYUBIL010" {
+				sev = "warning"
+			}
+			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
+		}
+	default:
+		return nil, fmt.Errorf("unknown syubil profile %q (expected strict, balanced, fast, or ci)", profile)
+	}
+
+	return cfg, nil
+}
+
+// LoadFile reads and parses a syubil.toml file.
+func LoadFile(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	cfg, err := ParseTOML(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Discover walks upward from dir looking for syubil.toml or .syubil.toml.
+// If none is found, it returns (DefaultConfig(), "", nil).
+func Discover(dir string) (*Config, string, error) {
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	cur, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	for {
+		for _, name := range []string{"syubil.toml", ".syubil.toml"} {
+			cand := filepath.Join(cur, name)
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				cfg, err := LoadFile(cand)
+				if err != nil {
+					return nil, cand, err
+				}
+				return cfg, cand, nil
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return DefaultConfig(), "", nil
+}
+
+// Validate checks that all configuration values are legal.
+func (c *Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("nil config")
+	}
+	switch strings.ToLower(c.Profile) {
+	case "", "strict", "balanced", "fast", "ci":
+	default:
+		return fmt.Errorf("invalid profile %q", c.Profile)
+	}
+	switch strings.ToLower(c.FailOn) {
+	case "", "error", "warning":
+	default:
+		return fmt.Errorf("invalid fail_on %q (expected error or warning)", c.FailOn)
+	}
+	if c.MaxWorkers < 0 {
+		return fmt.Errorf("max_workers must be >= 0, got %d", c.MaxWorkers)
+	}
+	if c.TimeoutMS < 0 {
+		return fmt.Errorf("timeout_ms must be >= 0, got %d", c.TimeoutMS)
+	}
+	for id, rc := range c.Rules {
+		if err := validateSeverity(id, rc.Severity); err != nil {
+			return err
+		}
+	}
+	for i, ov := range c.Overrides {
+		for id, rc := range ov.Rules {
+			if err := validateSeverity(fmt.Sprintf("override[%d].%s", i, id), rc.Severity); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateSeverity(label, sev string) error {
+	switch strings.ToLower(sev) {
+	case "", "error", "warning", "note", "off":
+		return nil
+	default:
+		return fmt.Errorf("invalid severity %q for %s (expected error, warning, note, or off)", sev, label)
+	}
+}
+
+// IsExcluded reports whether relPath matches any top-level exclude pattern
+// or an override with exclude = true.
+func (c *Config) IsExcluded(relPath string) bool {
+	if c == nil {
+		return false
+	}
+	norm := filepath.ToSlash(filepath.Clean(relPath))
+	for _, pat := range c.Exclude {
+		if MatchGlob(pat, norm) {
+			return true
+		}
+	}
+	for _, ov := range c.Overrides {
+		if ov.Exclude && matchAnyGlob(ov.Paths, norm) {
+			return true
+		}
+	}
+	return false
+}
+
+// RuleEnabled reports whether ruleID is enabled for relPath.
+func (c *Config) RuleEnabled(ruleID, relPath string) bool {
+	if c == nil {
+		return true
+	}
+	id := strings.ToUpper(strings.TrimSpace(ruleID))
+	enabled := true
+	if rc, ok := c.Rules[id]; ok {
+		if rc.Enabled != nil {
+			enabled = *rc.Enabled
+		}
+		if strings.EqualFold(rc.Severity, "off") {
+			enabled = false
+		}
+	}
+	norm := filepath.ToSlash(filepath.Clean(relPath))
+	for _, ov := range c.Overrides {
+		if !matchAnyGlob(ov.Paths, norm) {
+			continue
+		}
+		if rc, ok := ov.Rules[id]; ok {
+			if rc.Enabled != nil {
+				enabled = *rc.Enabled
+			}
+			if strings.EqualFold(rc.Severity, "off") {
+				enabled = false
+			}
+		}
+	}
+	return enabled
+}
+
+// RuleSeverity returns the effective severity ("error", "warning", "note", "off")
+// for ruleID on relPath.
+func (c *Config) RuleSeverity(ruleID, relPath string) string {
+	if c == nil {
+		return "error"
+	}
+	id := strings.ToUpper(strings.TrimSpace(ruleID))
+	sev := "error"
+	if rc, ok := c.Rules[id]; ok && rc.Severity != "" {
+		sev = strings.ToLower(rc.Severity)
+	}
+	norm := filepath.ToSlash(filepath.Clean(relPath))
+	for _, ov := range c.Overrides {
+		if !matchAnyGlob(ov.Paths, norm) {
+			continue
+		}
+		if rc, ok := ov.Rules[id]; ok && rc.Severity != "" {
+			sev = strings.ToLower(rc.Severity)
+		}
+	}
+	if !c.RuleEnabled(id, relPath) {
+		return "off"
+	}
+	return sev
+}
+
+// ConfigHash returns a deterministic SHA-256 hex digest of the effective
+// configuration, used to invalidate incremental proof cache entries.
+func (c *Config) ConfigHash() string {
+	if c == nil {
+		return ""
+	}
+	// Normalize slices/maps via canonical JSON encoding (encoding/json sorts map keys).
+	cp := *c
+	cp.Exclude = append([]string(nil), c.Exclude...)
+	sort.Strings(cp.Exclude)
+	raw, _ := json.Marshal(cp)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// Template returns a clean, commented syubil.toml starter configuration.
+func Template() string {
+	return `# Syubil (슈빌) configuration file
+# Profiles: strict | balanced | fast | ci
+profile = "balanced"
+
+# Fail CI on "error" or "warning"
+fail_on = "error"
+
+# Concurrency and performance (0 = auto GOMAXPROCS)
+max_workers = 0
+timeout_ms = 30000
+cache_dir = ".syubil-cache"
+include_tests = false
+
+# Optional baseline file for gradual adoption on legacy codebases
+# baseline = ".syubil-baseline.json"
+
+exclude = [
+  "vendor/**",
+  "testdata/**",
+  "**/*.pb.go",
+  "**/*_gen.go",
+]
+
+[rules]
+SYUBIL001 = { enabled = true, severity = "error" }   # Division by zero
+SYUBIL002 = { enabled = true, severity = "error" }   # Math domain (Sqrt/Acos/Asin/Log)
+SYUBIL003 = { enabled = true, severity = "error" }   # NaN-bypass clamp
+SYUBIL004 = { enabled = true, severity = "error" }   # Slice out-of-bounds
+SYUBIL005 = { enabled = true, severity = "error" }   # Nil pointer dereference
+SYUBIL006 = { enabled = true, severity = "warning" } # Resource / goroutine leak
+SYUBIL007 = { enabled = true, severity = "error" }   # Unsafe slice / aliasing
+SYUBIL008 = { enabled = true, severity = "warning" } # Flaky wall-clock test assertion
+SYUBIL009 = { enabled = true, severity = "error" }   # Integer overflow / unbounded alloc
+SYUBIL010 = { enabled = true, severity = "warning" } # Panic-prone assertion / nil map
+SYUBIL011 = { enabled = true, severity = "error" }   # Static //syubil:no_alloc violation
+
+# Example path-scoped override:
+# [[override]]
+# paths = ["examples/**", "cmd/**"]
+# SYUBIL008 = { enabled = false }
+`
+}
+
+// WriteTemplate writes the starter syubil.toml to path (failing if it already exists
+// unless overwrite is true).
+func WriteTemplate(path string, overwrite bool) error {
+	if !overwrite {
+		if _, err := os.Stat(path); err == nil {
+			return fmt.Errorf("%s already exists", path)
+		}
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(path, []byte(Template()), 0o644)
+}

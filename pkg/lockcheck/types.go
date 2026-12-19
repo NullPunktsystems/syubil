@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/NullPunktsystems/syubil/pkg/report"
 )
 
 // FindingKind classifies a static concurrency/deadlock hazard.
@@ -91,6 +93,37 @@ type Report struct {
 // Proved returns true iff zero deadlock or lock-leak findings were detected.
 func (r *Report) Proved() bool {
 	return len(r.Findings) == 0
+}
+
+// ToReportFindings converts lockcheck findings into canonical report.Finding
+// entries so `syubil check` can emit unified terminal, JSON, and SARIF output.
+func (r *Report) ToReportFindings() []report.Finding {
+	if r == nil || len(r.Findings) == 0 {
+		return nil
+	}
+	out := make([]report.Finding, 0, len(r.Findings))
+	for _, f := range r.Findings {
+		msg := f.Message
+		if len(f.Trace) > 0 {
+			steps := make([]string, len(f.Trace))
+			for i, s := range f.Trace {
+				steps[i] = s.String()
+			}
+			msg = msg + " [" + strings.Join(steps, " -> ") + "]"
+		}
+		out = append(out, report.Finding{
+			RuleID:   "SYUBIL_LOCK",
+			Kind:     string(f.Kind),
+			Status:   report.StatusFailed,
+			Severity: report.SeverityError,
+			Function: f.FuncName,
+			File:     f.File,
+			Line:     f.Line,
+			Col:      f.Col,
+			Message:  msg,
+		})
+	}
+	return out
 }
 
 // String formats a concise verification summary.

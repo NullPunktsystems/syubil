@@ -11,6 +11,7 @@ import (
 
 	"github.com/NullPunktsystems/syubil/pkg/contract"
 	"github.com/NullPunktsystems/syubil/pkg/domain"
+	"github.com/NullPunktsystems/syubil/pkg/smt"
 )
 
 type valueKind uint8
@@ -54,6 +55,7 @@ type funcAnalyzer struct {
 	findings    []Finding
 	checks      int
 	seenKeys    map[string]bool
+	linearFacts []smt.Constraint
 }
 
 func (a *funcAnalyzer) addFinding(pos token.Pos, kind, msg, counterexample string) {
@@ -614,6 +616,27 @@ func (a *funcAnalyzer) evalIndex(st *domain.State, idx *ast.IndexExpr) evalResul
 		upperOK := (!index.i.IsBottom() && index.i.Max < lenInt.Min) ||
 			(index.sym != "" && baseSym != "" && st.Rels.ProvesLT(index.sym, lenSym))
 
+		// SMT fallback for multi-variable index expressions such as buf[offset + i].
+		if (!lowerOK || !upperOK) && baseSym != "" {
+			if idxLin, ok := linearizeGoExpr(idx.Index); ok {
+				solver := buildSMTSolver(st, a.linearFacts)
+				if !lowerOK {
+					if g, ok := idxLin.toConstraint(smt.OpGE); ok {
+						if proved, _ := solver.Prove(g); proved {
+							lowerOK = true
+						}
+					}
+				}
+				if !upperOK {
+					if g, ok := idxLin.sub(newLinFormVar(lenSym)).toConstraint(smt.OpLT); ok {
+						if proved, _ := solver.Prove(g); proved {
+							upperOK = true
+						}
+					}
+				}
+			}
+		}
+
 		if !lowerOK || !upperOK {
 			var witness string
 			idxName := index.sym
@@ -665,6 +688,46 @@ func (a *funcAnalyzer) evalSlice(st *domain.State, sl *ast.SliceExpr) evalResult
 		loNonNeg := loVal.i.Min >= 0 || (loVal.sym != "" && st.Rels.ProvesLE("0", loVal.sym))
 		loLEHi := (loVal.i.Max <= hiVal.i.Min) || (loVal.sym != "" && hiVal.sym != "" && st.Rels.ProvesLE(loVal.sym, hiVal.sym))
 		hiLELen := (hiVal.i.Max <= lenInt.Min) || (hiVal.sym != "" && baseSym != "" && st.Rels.ProvesLE(hiVal.sym, lenSym))
+
+		// SMT fallback for multi-variable slice bounds such as buf[offset : offset+n].
+		if (!loNonNeg || !loLEHi || !hiLELen) && baseSym != "" {
+			var loLin, hiLin linForm
+			loOK, hiOK := false, false
+			if sl.Low == nil {
+				loLin, loOK = newLinFormInt(0), true
+			} else {
+				loLin, loOK = linearizeGoExpr(sl.Low)
+			}
+			if sl.High == nil {
+				hiLin, hiOK = newLinFormVar(lenSym), true
+			} else {
+				hiLin, hiOK = linearizeGoExpr(sl.High)
+			}
+			if loOK && hiOK {
+				solver := buildSMTSolver(st, a.linearFacts)
+				if !loNonNeg {
+					if g, ok := loLin.toConstraint(smt.OpGE); ok {
+						if proved, _ := solver.Prove(g); proved {
+							loNonNeg = true
+						}
+					}
+				}
+				if !loLEHi {
+					if g, ok := loLin.sub(hiLin).toConstraint(smt.OpLE); ok {
+						if proved, _ := solver.Prove(g); proved {
+							loLEHi = true
+						}
+					}
+				}
+				if !hiLELen {
+					if g, ok := hiLin.sub(newLinFormVar(lenSym)).toConstraint(smt.OpLE); ok {
+						if proved, _ := solver.Prove(g); proved {
+							hiLELen = true
+						}
+					}
+				}
+			}
+		}
 
 		if !loNonNeg || !loLEHi || !hiLELen {
 			var w string

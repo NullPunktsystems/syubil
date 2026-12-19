@@ -17,7 +17,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -26,6 +26,12 @@ func main() {
 func run(args []string) int {
 	if len(args) > 0 {
 		switch args[0] {
+		case "check":
+			return runCheck(args[1:])
+		case "init":
+			return runInit(args[1:])
+		case "baseline":
+			return runBaseline(args[1:])
 		case "lockcheck":
 			return runLockcheck(args[1:])
 		case "infer":
@@ -42,7 +48,7 @@ func runProve(args []string) int {
 	verbose := fs.Bool("v", false, "print every proved function")
 	showVersion := fs.Bool("version", false, "print syubil version and exit")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage:\n  syubil [flags] [packages or .go files]\n  syubil lockcheck [flags] [dirs...]\n  syubil infer [flags] [paths...]\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n  syubil check [flags] [paths...]\n  syubil init [--force] [syubil.toml]\n  syubil baseline [flags] [paths...]\n  syubil [flags] [packages or .go files]\n  syubil lockcheck [flags] [dirs...]\n  syubil infer [flags] [paths...]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
