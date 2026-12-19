@@ -435,4 +435,20 @@ defer resp.Body.Close()
 return io.ReadAll(io.LimitReader(resp.Body, 4<<20))`,
 		MinimalFix: "Use an `&http.Client{Timeout: ...}` and `&http.Server{ReadHeaderTimeout: ...}`, bound body reads with `io.LimitReader`/`http.MaxBytesReader`, and `defer resp.Body.Close()`.",
 	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL031",
+		Title:           "Supply-Chain and Go Module Hygiene Violation",
+		Category:        "security",
+		DefaultSeverity: "error",
+		CWE:             "CWE-1104",
+		Summary:         "Flags local filesystem `replace` directives in `go.mod`, disallowed `import \"C\"`/`unsafe`/`//go:linkname`, deprecated `io/ioutil`/`math/rand.Seed`, `golang.org/x/exp` drift, or missing/malformed `go.sum` `h1:` hashes.",
+		RootCause:       "Local `replace` paths break reproducible builds across machines; unchecked `unsafe`/`//go:linkname` bypasses Go memory safety; missing `go.sum` hashes weaken module supply-chain integrity.",
+		ProofTrace:      "Dependency hygiene prover (`pkg/depcheck`) parsed `go.mod`, `go.sum`, and AST imports/directives against module supply-chain invariants.",
+		BadExample: `// go.mod
+replace github.com/acme/core => ../local-core`,
+		GoodExample: `// go.mod: pin to an immutable version tag or commit SHA
+require github.com/acme/core v1.4.2`,
+		MinimalFix: "Remove local `replace` directives, pin dependencies to immutable versions/SHAs with verified `go.sum` `h1:` hashes, and replace deprecated stdlib imports.",
+	})
 }

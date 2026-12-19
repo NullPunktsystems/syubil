@@ -3,6 +3,7 @@ package apiwatch
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
@@ -63,7 +64,7 @@ func Diff(oldSnap, newSnap *Snapshot, opts Options) []report.Finding {
 			))
 			continue
 		}
-		if oldFn.Signature != newFn.Signature {
+		if strings.Compare(oldFn.Signature, newFn.Signature) != 0 {
 			out = append(out, makeFinding(
 				KindSignatureChanged, pkg, name, newFn.Pos,
 				fmt.Sprintf("exported signature of %s changed: %s -> %s", name, oldFn.Signature, newFn.Signature),
@@ -115,18 +116,18 @@ func Diff(oldSnap, newSnap *Snapshot, opts Options) []report.Finding {
 		case "interface":
 			// Removing, changing, OR adding a method/embed to an exported interface is breaking.
 			for _, m := range sortedStringKeys(oldT.Methods) {
-				oldSig := oldT.Methods[m]
-				newSig, exists := newT.Methods[m]
+				oldMethod := oldT.Methods[m]
+				newMethod, exists := newT.Methods[m]
 				if !exists {
 					out = append(out, makeFinding(
 						KindInterfaceChanged, pkg, name+"."+m, newT.Pos,
 						fmt.Sprintf("interface %s removed method %s", name, m),
 						"Preserve existing interface methods to avoid breaking callers.",
 					))
-				} else if oldSig != newSig {
+				} else if oldMethod != newMethod {
 					out = append(out, makeFinding(
 						KindInterfaceChanged, pkg, name+"."+m, newT.Pos,
-						fmt.Sprintf("interface %s method %s changed signature: %s -> %s", name, m, oldSig, newSig),
+						fmt.Sprintf("interface %s method %s changed signature: %s -> %s", name, m, oldMethod, newMethod),
 						"Preserve the interface method signature or define an extension interface.",
 					))
 				}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NullPunktsystems/syubil/pkg/alloccheck"
 	"github.com/NullPunktsystems/syubil/pkg/bullshit"
 	"github.com/NullPunktsystems/syubil/pkg/cache"
 	"github.com/NullPunktsystems/syubil/pkg/complexity"
@@ -19,11 +20,13 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/config"
 	"github.com/NullPunktsystems/syubil/pkg/cryptocheck"
 	"github.com/NullPunktsystems/syubil/pkg/deadcode"
+	"github.com/NullPunktsystems/syubil/pkg/htmlreport"
 	"github.com/NullPunktsystems/syubil/pkg/hygiene"
 	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/lockcheck"
 	"github.com/NullPunktsystems/syubil/pkg/netcheck"
 	"github.com/NullPunktsystems/syubil/pkg/prover"
+	"github.com/NullPunktsystems/syubil/pkg/racecheck"
 	"github.com/NullPunktsystems/syubil/pkg/report"
 	"github.com/NullPunktsystems/syubil/pkg/scaffold"
 	"github.com/NullPunktsystems/syubil/pkg/security"
@@ -42,6 +45,8 @@ type checkFlags struct {
 	baselinePath string
 	jsonOut      bool
 	sarifOut     bool
+	htmlOut      bool
+	formatFlag   string
 	ghaOut       bool
 	junitOut     bool
 	summaryOut   bool
@@ -63,6 +68,8 @@ func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
 	fs.StringVar(&cf.baselinePath, "baseline", "", "path to baseline JSON file for suppressing known findings")
 	fs.BoolVar(&cf.jsonOut, "json", false, "emit deterministic JSON report")
 	fs.BoolVar(&cf.sarifOut, "sarif", false, "emit GitHub Code Scanning SARIF 2.1.0 report")
+	fs.BoolVar(&cf.htmlOut, "html", false, "emit standalone Precision-Dark interactive HTML audit report")
+	fs.StringVar(&cf.formatFlag, "format", "", "output format: terminal|json|sarif|html|junit|summary|github-actions")
 	fs.BoolVar(&cf.ghaOut, "github-actions", false, "emit GitHub Actions workflow annotations")
 	fs.BoolVar(&cf.junitOut, "junit", false, "emit JUnit XML report")
 	fs.BoolVar(&cf.summaryOut, "summary", false, "emit per-rule ASCII summary table")
@@ -132,7 +139,27 @@ func runCheck(args []string) int {
 		return 2
 	}
 
+	switch strings.ToLower(strings.TrimSpace(cf.formatFlag)) {
+	case "html":
+		cf.htmlOut = true
+	case "json":
+		cf.jsonOut = true
+	case "sarif":
+		cf.sarifOut = true
+	case "junit":
+		cf.junitOut = true
+	case "summary":
+		cf.summaryOut = true
+	case "github-actions", "gha":
+		cf.ghaOut = true
+	}
+
 	switch {
+	case cf.htmlOut:
+		if err := htmlreport.Render(os.Stdout, "Syubil v"+version+" Audit Report", nil, rep.Findings); err != nil {
+			fmt.Fprintf(os.Stderr, "syubil check: html: %v\n", err)
+			return 2
+		}
 	case cf.sarifOut:
 		if err := report.WriteSARIF(os.Stdout, rep, report.SARIFOptions{
 			BaseDir:     wd,
@@ -364,6 +391,8 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 	hygOpts := hygieneOptionsFromConfig(cfg)
 	cryptoOpts := cryptoOptionsFromConfig(cfg)
 	deadOpts := deadcodeOptionsFromConfig(cfg)
+	raceOpts := racecheckOptionsFromConfig(cfg)
+	allocOpts := alloccheckOptionsFromConfig(cfg)
 	sqlOpts := sqlOptionsFromConfig(cfg)
 	netOpts := netOptionsFromConfig(cfg)
 	type pkgOutcome struct {
@@ -389,7 +418,7 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 			defer wg.Done()
 			for idx := range jobs {
 				pkg := ws.Packages[idx]
-				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, secOpts, concOpts, compOpts, hygOpts, cryptoOpts, deadOpts, sqlOpts, netOpts, store, cfgHash)
+				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, secOpts, concOpts, compOpts, hygOpts, cryptoOpts, deadOpts, raceOpts, allocOpts, sqlOpts, netOpts, store, cfgHash)
 			}
 		}()
 	}
@@ -427,6 +456,8 @@ func checkOnePackage(
 	hygOpts hygiene.Options,
 	cryptoOpts cryptocheck.Options,
 	deadOpts deadcode.Options,
+	raceOpts racecheck.Options,
+	allocOpts alloccheck.Options,
 	sqlOpts sqlcheck.Options,
 	netOpts netcheck.Options,
 	store *cache.Store,
@@ -598,6 +629,16 @@ func checkOnePackage(
 				findings = append(findings, f)
 			}
 		}
+		for _, f := range racecheck.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, raceOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
+		for _, f := range alloccheck.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, allocOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
 		for _, f := range sqlcheck.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, sqlOpts) {
 			if f, ok := applyRuleConfig(f, wd, cfg); ok {
 				findings = append(findings, f)
@@ -736,6 +777,32 @@ func deadcodeOptionsFromConfig(cfg *config.Config) deadcode.Options {
 		}
 	}
 	return opts
+}
+
+func racecheckOptionsFromConfig(cfg *config.Config) racecheck.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range racecheck.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return racecheck.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func alloccheckOptionsFromConfig(cfg *config.Config) alloccheck.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range alloccheck.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return alloccheck.Options{Enabled: enabled, Disabled: disabled}
 }
 
 func sqlOptionsFromConfig(cfg *config.Config) sqlcheck.Options {

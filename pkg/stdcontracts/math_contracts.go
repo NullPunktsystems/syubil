@@ -183,8 +183,9 @@ func evalAtan2(y, x domain.FloatInterval) domain.FloatInterval {
 		if y.IsNonNeg() && !y.MayBeZero() {
 			// y > 0 -> (0, Pi]
 			lo = 0
-		} else if !y.Empty && !y.MayPosInf && y.Max < 0 {
-			// y < 0 -> [-Pi, 0]
+		} else if !y.Empty && !y.MayPosInf && y.Max < 0 && x.IsNonNeg() {
+			// y < 0 with x >= 0 -> [-Pi/2, 0]. Note: when x < 0, y/x can underflow
+			// to +0.0 in Go's math.Atan2, returning +Pi instead of -Pi!
 			hi = 0
 		}
 		if x.IsPos() && !x.MayPosInf && y.IsFinite() && !y.Empty {

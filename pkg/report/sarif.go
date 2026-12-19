@@ -284,10 +284,13 @@ var ruleDescriptions = map[string]string{
 	"SYUBIL022":       "Go production hygiene defect (broken %w error wrap, dropped context.Context, defer in loop)",
 	"SYUBIL023":       "SMT-proved unreachable branch, tautological/contradictory guard, or dead store",
 	"SYUBIL024":       "Architecture DAG, layer boundary, forbidden import, or go.mod replace violation",
+	"SYUBIL025":       "Unsynchronized shared-memory data race or WaitGroup.Add inside spawned goroutine",
+	"SYUBIL026":       "Avoidable hot-loop heap allocation or //syubil:zero_alloc contract violation",
 	"SYUBIL027":       "Crypto or secret hygiene defect (weak algo, math/rand secret, timing compare, insecure TLS, constant GCM nonce)",
 	"SYUBIL028":       "Go public API breaking change between versions (removed export, changed signature/field/interface)",
 	"SYUBIL029":       "SQL injection or DB resource leak (missing rows.Close, rows.Err, or tx.Rollback)",
 	"SYUBIL030":       "HTTP/network hardening defect (missing timeouts, unbounded body read, unclosed resp.Body)",
+	"SYUBIL031":       "Supply-chain or module hygiene defect (local replace, unallowlisted CGO/unsafe/linkname, deprecated import, go.sum integrity)",
 	"SYUBIL-CONTRACT": "Formal contract obligation (requires/ensures/safety invariant)",
 	"SYUBIL-DEADLOCK": "Potential mutex re-entrancy, lock-order cycle, or lock leak",
 }
