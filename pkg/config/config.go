@@ -38,6 +38,12 @@ var AllRuleIDs = []string{
 	"SYUBIL020", // Resource / timer leaks (time.After in loop, unclosed handles)
 	"SYUBIL021", // Accidental O(N^2) & hot-loop traps (string concat, regexp/format/scan in loop)
 	"SYUBIL022", // Go production hygiene (%w error wrapping, dropped context, defer in loop)
+	"SYUBIL023", // SMT-powered deadcode, unreachable branch & tautological guard prover
+	"SYUBIL024", // Declarative architecture DAG & layer-boundary enforcer
+	"SYUBIL027", // Crypto & secret hygiene (weak algos, math/rand, non-constant-time compare, TLS, GCM nonce)
+	"SYUBIL028", // Go public API breaking-change diff (syubil compat)
+	"SYUBIL029", // SQL injection & DB resource safety (rows.Close, rows.Err, tx.Rollback)
+	"SYUBIL030", // HTTP/network hardening (timeouts, bounded body reads, resp.Body.Close)
 }
 
 // TestConfig configures `syubil test` execution behavior.
@@ -148,7 +154,7 @@ func ForProfile(profile string) (*Config, error) {
 		cfg.TimeoutMS = 60000
 		for _, id := range AllRuleIDs {
 			sev := "error"
-			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" || id == "SYUBIL021" || id == "SYUBIL022" {
+			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" || id == "SYUBIL021" || id == "SYUBIL022" || id == "SYUBIL023" || id == "SYUBIL028" {
 				sev = "warning"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -160,7 +166,8 @@ func ForProfile(profile string) (*Config, error) {
 		for _, id := range AllRuleIDs {
 			switch id {
 			case "SYUBIL009", "SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016",
-				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020":
+				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020",
+				"SYUBIL027", "SYUBIL029", "SYUBIL030":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
 			case "SYUBIL008":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(false), Severity: "off"}
@@ -417,6 +424,12 @@ SYUBIL019 = { enabled = true, severity = "error" }   # Copy-of-lock & defer Unlo
 SYUBIL020 = { enabled = true, severity = "warning" } # Resource / timer leaks
 SYUBIL021 = { enabled = true, severity = "warning" } # Accidental O(N^2) & hot-loop traps
 SYUBIL022 = { enabled = true, severity = "warning" } # Go hygiene (%w wrap, dropped ctx, defer in loop)
+SYUBIL023 = { enabled = true, severity = "warning" } # SMT deadcode & unreachable branches
+SYUBIL024 = { enabled = true, severity = "error" }   # Architecture DAG & layer boundaries
+SYUBIL027 = { enabled = true, severity = "error" }   # Crypto & secret hygiene
+SYUBIL028 = { enabled = true, severity = "warning" } # Public API breaking-change diff
+SYUBIL029 = { enabled = true, severity = "error" }   # SQL injection & DB resource safety
+SYUBIL030 = { enabled = true, severity = "error" }   # HTTP/network hardening
 
 # Example path-scoped override:
 # [[override]]

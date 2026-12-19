@@ -17,12 +17,17 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/complexity"
 	"github.com/NullPunktsystems/syubil/pkg/concurrency"
 	"github.com/NullPunktsystems/syubil/pkg/config"
+	"github.com/NullPunktsystems/syubil/pkg/cryptocheck"
+	"github.com/NullPunktsystems/syubil/pkg/deadcode"
 	"github.com/NullPunktsystems/syubil/pkg/hygiene"
 	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/lockcheck"
+	"github.com/NullPunktsystems/syubil/pkg/netcheck"
 	"github.com/NullPunktsystems/syubil/pkg/prover"
 	"github.com/NullPunktsystems/syubil/pkg/report"
+	"github.com/NullPunktsystems/syubil/pkg/scaffold"
 	"github.com/NullPunktsystems/syubil/pkg/security"
+	"github.com/NullPunktsystems/syubil/pkg/sqlcheck"
 	"github.com/NullPunktsystems/syubil/pkg/workspace"
 )
 
@@ -72,9 +77,34 @@ func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
 
 func runInit(args []string) int {
 	fs := flag.NewFlagSet("syubil init", flag.ContinueOnError)
-	force := fs.Bool("force", false, "overwrite existing syubil.toml")
+	force := fs.Bool("force", false, "overwrite existing syubil.toml (and CI workflow)")
+	withCI := fs.Bool("ci", false, "also generate .github/workflows/syubil.yml SARIF CI gate")
+	profile := fs.String("profile", "ci", "profile to use in generated GitHub Actions workflow")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *withCI {
+		dir := "."
+		if fs.NArg() > 0 {
+			dir = fs.Arg(0)
+		}
+		res, err := scaffold.Init(scaffold.Options{
+			Dir:       dir,
+			Profile:   *profile,
+			IncludeCI: true,
+			Force:     *force,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "syubil init: %v\n", err)
+			return 2
+		}
+		for _, p := range res.Written {
+			fmt.Printf("Created %s\n", p)
+		}
+		for _, p := range res.Skipped {
+			fmt.Printf("Skipped %s (already exists; pass --force to overwrite)\n", p)
+		}
+		return 0
 	}
 	target := "syubil.toml"
 	if fs.NArg() > 0 {
@@ -332,6 +362,10 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 	concOpts := concurrencyOptionsFromConfig(cfg)
 	compOpts := complexityOptionsFromConfig(cfg)
 	hygOpts := hygieneOptionsFromConfig(cfg)
+	cryptoOpts := cryptoOptionsFromConfig(cfg)
+	deadOpts := deadcodeOptionsFromConfig(cfg)
+	sqlOpts := sqlOptionsFromConfig(cfg)
+	netOpts := netOptionsFromConfig(cfg)
 	type pkgOutcome struct {
 		funcs    int
 		findings []report.Finding
@@ -355,7 +389,7 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 			defer wg.Done()
 			for idx := range jobs {
 				pkg := ws.Packages[idx]
-				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, secOpts, concOpts, compOpts, hygOpts, store, cfgHash)
+				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, secOpts, concOpts, compOpts, hygOpts, cryptoOpts, deadOpts, sqlOpts, netOpts, store, cfgHash)
 			}
 		}()
 	}
@@ -391,6 +425,10 @@ func checkOnePackage(
 	concOpts concurrency.Options,
 	compOpts complexity.Options,
 	hygOpts hygiene.Options,
+	cryptoOpts cryptocheck.Options,
+	deadOpts deadcode.Options,
+	sqlOpts sqlcheck.Options,
+	netOpts netcheck.Options,
 	store *cache.Store,
 	cfgHash string,
 ) struct {
@@ -550,6 +588,26 @@ func checkOnePackage(
 				findings = append(findings, f)
 			}
 		}
+		for _, f := range cryptocheck.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, cryptoOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
+		for _, f := range deadcode.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, deadOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
+		for _, f := range sqlcheck.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, sqlOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
+		for _, f := range netcheck.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, netOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
 	}
 
 	funcCount := 0
@@ -651,6 +709,59 @@ func hygieneOptionsFromConfig(cfg *config.Config) hygiene.Options {
 		}
 	}
 	return hygiene.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func cryptoOptionsFromConfig(cfg *config.Config) cryptocheck.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range cryptocheck.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return cryptocheck.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func deadcodeOptionsFromConfig(cfg *config.Config) deadcode.Options {
+	opts := deadcode.DefaultOptions()
+	opts.Enabled = make(map[string]bool)
+	opts.Disabled = make(map[string]bool)
+	for _, id := range deadcode.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			opts.Enabled[id] = true
+		} else {
+			opts.Disabled[id] = true
+		}
+	}
+	return opts
+}
+
+func sqlOptionsFromConfig(cfg *config.Config) sqlcheck.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range sqlcheck.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return sqlcheck.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func netOptionsFromConfig(cfg *config.Config) netcheck.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range netcheck.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return netcheck.Options{Enabled: enabled, Disabled: disabled}
 }
 
 func mapSeverity(s string) report.Severity {
