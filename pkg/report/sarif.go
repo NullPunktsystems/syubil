@@ -280,6 +280,8 @@ var ruleDescriptions = map[string]string{
 	"SYUBIL018":       "WaitGroup or channel misuse (wg.Add inside goroutine, deadlock, double close)",
 	"SYUBIL019":       "Copy of sync lock by value or defer mu.Unlock() inside a loop",
 	"SYUBIL020":       "Timer or handle leak (time.After in loop, unclosed sql.Rows/Response.Body/File)",
+	"SYUBIL021":       "Accidental O(N^2) or hot-loop allocation trap (string +=, regexp, format, nested linear scan)",
+	"SYUBIL022":       "Go production hygiene defect (broken %w error wrap, dropped context.Context, defer in loop)",
 	"SYUBIL-CONTRACT": "Formal contract obligation (requires/ensures/safety invariant)",
 	"SYUBIL-DEADLOCK": "Potential mutex re-entrancy, lock-order cycle, or lock leak",
 }

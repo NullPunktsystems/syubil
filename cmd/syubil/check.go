@@ -14,8 +14,10 @@ import (
 
 	"github.com/NullPunktsystems/syubil/pkg/bullshit"
 	"github.com/NullPunktsystems/syubil/pkg/cache"
+	"github.com/NullPunktsystems/syubil/pkg/complexity"
 	"github.com/NullPunktsystems/syubil/pkg/concurrency"
 	"github.com/NullPunktsystems/syubil/pkg/config"
+	"github.com/NullPunktsystems/syubil/pkg/hygiene"
 	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/lockcheck"
 	"github.com/NullPunktsystems/syubil/pkg/prover"
@@ -328,6 +330,8 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 	bOpts := bullshitOptionsFromConfig(cfg)
 	secOpts := securityOptionsFromConfig(cfg)
 	concOpts := concurrencyOptionsFromConfig(cfg)
+	compOpts := complexityOptionsFromConfig(cfg)
+	hygOpts := hygieneOptionsFromConfig(cfg)
 	type pkgOutcome struct {
 		funcs    int
 		findings []report.Finding
@@ -351,7 +355,7 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 			defer wg.Done()
 			for idx := range jobs {
 				pkg := ws.Packages[idx]
-				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, secOpts, concOpts, store, cfgHash)
+				outcomes[idx] = checkOnePackage(pkg, wd, cfg, bOpts, secOpts, concOpts, compOpts, hygOpts, store, cfgHash)
 			}
 		}()
 	}
@@ -385,6 +389,8 @@ func checkOnePackage(
 	bOpts bullshit.Options,
 	secOpts security.Options,
 	concOpts concurrency.Options,
+	compOpts complexity.Options,
+	hygOpts hygiene.Options,
 	store *cache.Store,
 	cfgHash string,
 ) struct {
@@ -404,7 +410,7 @@ func checkOnePackage(
 				fileBytes[filepath.Base(p)] = data
 			}
 		}
-		cacheKey = cache.KeyForPackage(fileBytes, "v0.5-check:"+cfgHash)
+		cacheKey = cache.KeyForPackage(fileBytes, "v0.6-check:"+cfgHash)
 		var cached cachedPkgResult
 		if store.Get(cacheKey, &cached) {
 			return struct {
@@ -532,6 +538,20 @@ func checkOnePackage(
 		}
 	}
 
+	// 7. Static complexity & hot-loop prover (SYUBIL021) + Go hygiene prover (SYUBIL022).
+	if len(allAST) > 0 {
+		for _, f := range complexity.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, compOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
+		for _, f := range hygiene.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, hygOpts) {
+			if f, ok := applyRuleConfig(f, wd, cfg); ok {
+				findings = append(findings, f)
+			}
+		}
+	}
+
 	funcCount := 0
 	for _, f := range allAST {
 		for _, d := range f.Decls {
@@ -605,6 +625,32 @@ func concurrencyOptionsFromConfig(cfg *config.Config) concurrency.Options {
 		}
 	}
 	return concurrency.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func complexityOptionsFromConfig(cfg *config.Config) complexity.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range complexity.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return complexity.Options{Enabled: enabled, Disabled: disabled}
+}
+
+func hygieneOptionsFromConfig(cfg *config.Config) hygiene.Options {
+	enabled := make(map[string]bool)
+	disabled := make(map[string]bool)
+	for _, id := range hygiene.AllRuleIDs() {
+		if cfg.RuleEnabled(id, "") {
+			enabled[id] = true
+		} else {
+			disabled[id] = true
+		}
+	}
+	return hygiene.Options{Enabled: enabled, Disabled: disabled}
 }
 
 func mapSeverity(s string) report.Severity {

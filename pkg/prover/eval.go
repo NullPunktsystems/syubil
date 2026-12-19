@@ -12,6 +12,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/contract"
 	"github.com/NullPunktsystems/syubil/pkg/domain"
 	"github.com/NullPunktsystems/syubil/pkg/smt"
+	"github.com/NullPunktsystems/syubil/pkg/stdcontracts"
 )
 
 type valueKind uint8
@@ -416,10 +417,15 @@ func (a *funcAnalyzer) evalCall(st *domain.State, call *ast.CallExpr) evalResult
 		}
 	}
 
-	// Standard library math.* functions.
+	// Standard library calls backed by pkg/stdcontracts (75+ mathematical contracts).
 	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "math" {
-			return a.evalMathCall(st, call, sel.Sel.Name)
+		if pkg, ok := sel.X.(*ast.Ident); ok {
+			if pkg.Name == "math" {
+				return a.evalMathCall(st, call, sel.Sel.Name)
+			}
+			if res, handled := a.evalStdlibCall(st, call, pkg.Name, sel.Sel.Name); handled {
+				return res
+			}
 		}
 	}
 
@@ -499,7 +505,59 @@ func (a *funcAnalyzer) evalMathCall(st *domain.State, call *ast.CallExpr, name s
 			return evalResult{kind: valFloat, f: f0.Join(f1)}
 		}
 	}
+
+	// Fallback to pkg/stdcontracts for all other math.* functions (Exp, Pow,
+	// Atan, Atan2, Hypot, Floor, Ceil, Round, Trunc, Mod, Tanh, etc.).
+	floatArgs := make([]domain.FloatInterval, len(call.Args))
+	floatArgs[0] = f0
+	for i := 1; i < len(call.Args); i++ {
+		floatArgs[i] = a.evalExpr(st, call.Args[i]).asFloat()
+	}
+	if res, ok := stdcontracts.ApplyToInterval("math", name, floatArgs...); ok {
+		a.checkFloatNoNaN(call.Pos(), fmt.Sprintf("math.%s may produce NaN or Inf", name), res, st, call.Args...)
+		return evalResult{kind: valFloat, f: res}
+	}
 	return evalResult{kind: valFloat, f: domain.FloatTop()}
+}
+
+func (a *funcAnalyzer) evalStdlibCall(st *domain.State, call *ast.CallExpr, pkgName, funcName string) (evalResult, bool) {
+	sum, ok := stdcontracts.Lookup(pkgName, funcName)
+	if !ok {
+		return evalResult{}, false
+	}
+	argVals := make([]evalResult, len(call.Args))
+	for i, arg := range call.Args {
+		argVals[i] = a.evalExpr(st, arg)
+	}
+	switch sum.ReturnKind {
+	case stdcontracts.RetFloat:
+		fArgs := make([]domain.FloatInterval, len(argVals))
+		for i, av := range argVals {
+			fArgs[i] = av.asFloat()
+		}
+		if iv, ok := stdcontracts.ApplyToInterval(pkgName, funcName, fArgs...); ok {
+			return evalResult{kind: valFloat, f: iv}, true
+		}
+	case stdcontracts.RetInt:
+		iArgs := make([]domain.IntInterval, len(argVals))
+		for i, av := range argVals {
+			iArgs[i] = av.i
+		}
+		if iv, ok := stdcontracts.ApplyToIntInterval(pkgName, funcName, iArgs...); ok {
+			return evalResult{kind: valInt, i: iv}, true
+		}
+	case stdcontracts.RetError, stdcontracts.RetReader:
+		nArgs := make([]domain.Nullability, len(argVals))
+		for i, av := range argVals {
+			nArgs[i] = av.n
+		}
+		if nv, ok := stdcontracts.ApplyToNullability(pkgName, funcName, nArgs...); ok {
+			return evalResult{kind: valPtr, n: nv}, true
+		}
+	case stdcontracts.RetBool:
+		return evalResult{kind: valBool}, true
+	}
+	return evalResult{}, false
 }
 
 func (a *funcAnalyzer) evalInterprocCall(st *domain.State, call *ast.CallExpr, sum *funcSummary) evalResult {

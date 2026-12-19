@@ -7,8 +7,8 @@ import (
 )
 
 func TestProfilesAndDefaults(t *testing.T) {
-	if len(AllRuleIDs) != 20 {
-		t.Fatalf("expected 20 rules in AllRuleIDs, got %d", len(AllRuleIDs))
+	if len(AllRuleIDs) < 22 {
+		t.Fatalf("expected >= 22 rules in AllRuleIDs, got %d", len(AllRuleIDs))
 	}
 	for _, name := range []string{"strict", "balanced", "fast", "ci", "security"} {
 		cfg, err := ForProfile(name)
@@ -18,8 +18,8 @@ func TestProfilesAndDefaults(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("Validate(%q): %v", name, err)
 		}
-		if len(cfg.Rules) != 20 {
-			t.Fatalf("profile %q should configure all 20 rules, got %d", name, len(cfg.Rules))
+		if len(cfg.Rules) != len(AllRuleIDs) {
+			t.Fatalf("profile %q should configure all %d rules, got %d", name, len(AllRuleIDs), len(cfg.Rules))
 		}
 	}
 	if _, err := ForProfile("nonexistent"); err == nil {

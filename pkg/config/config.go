@@ -36,6 +36,8 @@ var AllRuleIDs = []string{
 	"SYUBIL018", // WaitGroup & channel misuse (wg.Add in goroutine, deadlock, double close)
 	"SYUBIL019", // Copy-of-lock by value & defer Unlock in loop
 	"SYUBIL020", // Resource / timer leaks (time.After in loop, unclosed handles)
+	"SYUBIL021", // Accidental O(N^2) & hot-loop traps (string concat, regexp/format/scan in loop)
+	"SYUBIL022", // Go production hygiene (%w error wrapping, dropped context, defer in loop)
 }
 
 // TestConfig configures `syubil test` execution behavior.
@@ -146,7 +148,7 @@ func ForProfile(profile string) (*Config, error) {
 		cfg.TimeoutMS = 60000
 		for _, id := range AllRuleIDs {
 			sev := "error"
-			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" {
+			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" || id == "SYUBIL021" || id == "SYUBIL022" {
 				sev = "warning"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -413,6 +415,8 @@ SYUBIL017 = { enabled = true, severity = "warning" } # Static data-race detector
 SYUBIL018 = { enabled = true, severity = "error" }   # WaitGroup & channel bugs
 SYUBIL019 = { enabled = true, severity = "error" }   # Copy-of-lock & defer Unlock in loop
 SYUBIL020 = { enabled = true, severity = "warning" } # Resource / timer leaks
+SYUBIL021 = { enabled = true, severity = "warning" } # Accidental O(N^2) & hot-loop traps
+SYUBIL022 = { enabled = true, severity = "warning" } # Go hygiene (%w wrap, dropped ctx, defer in loop)
 
 # Example path-scoped override:
 # [[override]]

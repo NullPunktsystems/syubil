@@ -65,7 +65,7 @@ Syubil parses standard Go comments prefixed with `//syubil:` (or the `//prove:` 
 
 Supported expression primitives: `finite(x)`, `nan(x)`, `inf(x)`, `nonnil(p)`, `nil(p)`, `len(s)`, `abs(x)`, chained comparisons (`0 <= i < len(s)`), implication (`=>`), boolean operators (`&&`, `||`, `!`), and arithmetic (`+`, `-`, `*`, `/`).
 
-## Static Rules (`SYUBIL001`..`SYUBIL020`)
+## Static Rules (`SYUBIL001`..`SYUBIL022`)
 
 | Rule ID | Category | Detects |
 | :--- | :--- | :--- |
@@ -89,6 +89,8 @@ Supported expression primitives: `finite(x)`, `nan(x)`, `inf(x)`, `nonnil(p)`, `
 | `SYUBIL018` | Concurrency | `wg.Add` inside `go func()`, unbuffered channel send+recv deadlock, or double `close(ch)` |
 | `SYUBIL019` | Concurrency | Copy of `sync.Mutex`/`RWMutex`/`WaitGroup` by value and `defer mu.Unlock()` inside a loop |
 | `SYUBIL020` | Concurrency | `time.After` inside `for { select }` loops and unclosed `sql.Rows`/`http.Response.Body`/`os.File` handles |
+| `SYUBIL021` | Performance | Accidental `O(N^2)` & hot-loop traps (`s +=` string concat, `regexp.Compile`, `fmt.Sprintf`/`json.Marshal`, nested linear scan) |
+| `SYUBIL022` | Hygiene | Broken `fmt.Errorf("%v", err)` wrapping (missing `%w`), dropped `context.Context`, and `defer` inside loops |
 
 ## Quick Start
 
@@ -143,6 +145,11 @@ Run `syubil check` and `syubil test` on any Go project (single-module, `go.work`
 ./syubil diff origin/main
 ./syubil diff --base origin/main --sarif > pr.sarif
 
+# SMT-seeded native Go fuzz target generator and zero-dep LSP server (VS Code / Neovim / Antigravity)
+./syubil fuzz --dry-run ./pkg/...
+./syubil fuzz --run ./examples/aerospace
+./syubil lsp
+
 # Focused subcommands
 ./syubil -v ./examples/aerospace
 ./syubil lockcheck ./...
@@ -179,13 +186,11 @@ Every package is 100% pure Go with zero third-party dependencies:
 - `pkg/fixer`: AST-guided safe auto-fixer generating unified diffs and `gofmt`-verified surgical edits for `SYUBIL003`, `SYUBIL006`, and `SYUBIL009`.
 - `pkg/mutation`: Pure-Go AST mutation testing engine (`<`/`<=`/`>`/`>=`, `==`/`!=`, `+`/`-`, `&&`/`||`, early-return guards) running in isolated `go test -overlay` sandboxes with static contract kills and exact Mutation Kill Score %.
 - `pkg/diff`: Git-diff-aware PR gate mapping changed lines to touched functions + intra-package transitive callers, filtering legacy noise, and computing touched contract coverage %.
-- `pkg/concurrency`: Static concurrency provers (`SYUBIL017`..`SYUBIL020`) catching data races, WaitGroup/channel misuse, lock copy-by-value & `defer Unlock` in loops, and timer/handle leaks.
-- `pkg/testengine`: Contract-guided adversarial boundary vector generator (`NaN`, `+/-Inf`, `-0.0`, `MinInt64`/`MaxInt64`, invalid UTF-8) with counterexample shrinking, `*_syubil_gen_test.go` generation, and two-stage static fail-fast + parallel `go test -json` runner with flake detection, timing leaderboard, and JUnit XML output.
-- `pkg/config`: Zero-dependency `syubil.toml` parser with profiles (`strict`, `balanced`, `fast`, `ci`, `security`), all 20 rules, `[test]` config section, `**` glob excludes, path overrides, and deterministic config hashing.
-- `pkg/cache`: Thread-safe SHA-256 content-addressed incremental disk cache (`.syubil-cache`) with atomic writes (`271 ns/op`, `0 allocs/op` on warm cache hits).
-- `pkg/workspace`: Universal multi-module workspace loader (`go.work`, nested `go.mod`, build tags, vendor skip, graceful CGo AST fallback).
-- `pkg/report`: Terminal proof ledger with snippets, per-rule ASCII summary tables, deterministic JSON, GitHub Code Scanning SARIF 2.1.0, JUnit XML, GitHub Actions annotations, and incremental baseline filtering.
-- `cmd/syubil`: Standalone CLI wiring `check`, `test`, `fix`, `watch`, `doctor`, `mutate`, `diff`, `init`, `baseline`, `prove`, `lockcheck`, and `infer`.
+- `pkg/stdcontracts`: 75 pre-baked sound Go stdlib mathematical contracts (`math.*`, `strings`, `bytes`, `slices`, `strconv`, `filepath`, `errors`, `fmt`, `io`, `crypto/subtle`) wired into `pkg/prover`.
+- `pkg/lsp`: Zero-dependency JSON-RPC 2.0 Language Server Protocol (`syubil lsp`) publishing live diagnostics and proved contract hover cards for VS Code, Neovim, and Antigravity.
+- `pkg/fuzzgen`: SMT/boundary-seeded native Go `Fuzz*(f *testing.F)` generator (`syubil fuzz`) enforcing `//syubil:requires`, `//syubil:no_nan`, `//syubil:ensures`, and panic-freedom.
+- `pkg/complexity` & `pkg/hygiene`: High-signal static provers for `SYUBIL021` (accidental `O(N^2)` & hot-loop traps) and `SYUBIL022` (`%w` error wrapping, dropped `context.Context`, `defer` in loops).
+- `cmd/syubil`: Standalone CLI wiring `check`, `test`, `fix`, `watch`, `doctor`, `mutate`, `diff`, `fuzz`, `lsp`, `init`, `baseline`, `prove`, `lockcheck`, and `infer`.
 
 ## Benchmarks
 
