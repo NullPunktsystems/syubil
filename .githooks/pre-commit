@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Copyright 2026 Nullpunkt Systems.
+# Licensed under the Apache License, Version 2.0.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/nullpunkt"
+BIN="$CACHE_DIR/syubil-$SHA"
+
+resolve_syubil() {
+  if [ -x "$BIN" ]; then
+    printf '%s\n' "$BIN"
+    return 0
+  fi
+
+  mkdir -p "$CACHE_DIR"
+  local tmp_bin
+  tmp_bin="$(mktemp "$CACHE_DIR/.syubil-$SHA.XXXXXX")"
+
+  if command -v go >/dev/null 2>&1; then
+    if (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -o "$tmp_bin" ./cmd/syubil); then
+      chmod +x "$tmp_bin"
+      mv -f "$tmp_bin" "$BIN"
+      printf '%s\n' "$BIN"
+      return 0
+    fi
+  elif command -v nix >/dev/null 2>&1; then
+    if (cd "$ROOT" && nix develop --command env CGO_ENABLED=0 go build -trimpath -o "$tmp_bin" ./cmd/syubil); then
+      chmod +x "$tmp_bin"
+      mv -f "$tmp_bin" "$BIN"
+      printf '%s\n' "$BIN"
+      return 0
+    fi
+  fi
+
+  rm -f "$tmp_bin"
+  if command -v syubil >/dev/null 2>&1; then
+    command -v syubil
+    return 0
+  fi
+
+  echo "FAIL pre-commit: unable to build or locate syubil binary" >&2
+  return 1
+}
+
+SYUBIL_BIN="$(resolve_syubil)"
+exec "$SYUBIL_BIN" hook pre-commit --dir "$ROOT"

@@ -1,0 +1,68 @@
+# Syubil self-verification configuration (Apache 2.0, zero external deps).
+
+[check]
+profile = "balanced"
+fail_on = "error"
+max_workers = 2
+timeout_ms = 30000
+cache_dir = ".syubil-cache"
+include_tests = false
+exclude = [
+  "vendor/**",
+  "testdata/**",
+  "**/*.pb.go",
+  "**/*_gen.go",
+]
+
+[test]
+race = true
+repeat = 1
+proptest = true
+fail_fast_static = true
+
+[git]
+# Syubil uses direct-push to origin/main with mandatory fail-closed verify stamps.
+protected_branches = []
+require_stamp = true
+
+[lineguard]
+max_lines = 1000
+extensions = [".go"]
+skip_generated = true
+
+[[lineguard.override]]
+pattern = "pkg/prover/analyze.go"
+max_lines = 1100
+
+[[lineguard.override]]
+pattern = "pkg/prover/eval.go"
+max_lines = 1010
+
+[secrets]
+allowlist_paths = [
+  ".git/**",
+  "vendor/**",
+  "pkg/cryptocheck/cryptocheck_test.go",
+  "pkg/gitguard/gitguard_test.go",
+  "pkg/secretscan/secretscan_test.go",
+  "pkg/security/security_test.go",
+]
+
+[arch]
+check_cycles = true
+forbid_replace = true
+
+[[binary]]
+name = "syubil"
+pkg = "./cmd/syubil"
+trimpath = true
+cgo_enabled = false
+check_home_path = true
+
+[rules]
+# Keep heuristic infer rules advisory while all security, concurrency, contract,
+# architecture, lineguard, and secretscan gates remain fail-closed errors.
+SYUBIL001 = { enabled = true, severity = "warning" }
+SYUBIL002 = { enabled = true, severity = "warning" }
+SYUBIL004 = { enabled = true, severity = "warning" }
+SYUBIL005 = { enabled = true, severity = "warning" }

@@ -12,19 +12,23 @@ import (
 func ParseTOML(data []byte) (*Config, error) {
 	lines := strings.Split(string(data), "\n")
 
-	// Pre-scan for top-level profile so profile defaults are applied before overrides.
+	// Pre-scan for top-level or [check] profile so profile defaults are applied before overrides.
 	profile := "balanced"
-	inSection := false
+	preSec := ""
 	for _, raw := range lines {
 		line := stripTOMLComment(raw)
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "[") {
-			inSection = true
+		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
+			preSec = strings.TrimSpace(line[2 : len(line)-2])
 			continue
 		}
-		if !inSection {
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			preSec = strings.TrimSpace(line[1 : len(line)-1])
+			continue
+		}
+		if preSec == "" || preSec == "check" {
 			if k, v, ok := splitKV(line); ok && k == "profile" {
 				if s, err := parseTOMLString(v); err == nil {
 					profile = s
@@ -109,7 +113,7 @@ func ParseTOML(data []byte) (*Config, error) {
 
 func applyTOMLKey(cfg *Config, section string, curOverride int, v07 *v07ParseState, key, val string, lineNum int) error {
 	switch {
-	case section == "":
+	case section == "" || section == "check":
 		return applyRootKey(cfg, key, val, lineNum)
 	case section == "test":
 		return applyTestKey(&cfg.Test, key, val, lineNum)

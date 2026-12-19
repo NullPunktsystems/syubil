@@ -237,3 +237,34 @@ timeout_sec = 30
 		t.Fatalf("unexpected [[gate.external]]: %+v", cfg.ExternalGates)
 	}
 }
+
+func TestParseCheckAndArchSections(t *testing.T) {
+	raw := `
+[check]
+profile = "ci"
+fail_on = "error"
+max_workers = 2
+
+[arch]
+check_cycles = true
+forbid_replace = true
+allowed_replaces = ["example.com/local"]
+
+[baseline]
+file = ".syubil-baseline.json"
+ratchet = true
+`
+	cfg, err := ParseTOML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseTOML check+arch: %v", err)
+	}
+	if cfg.Profile != "ci" || cfg.FailOn != "error" || cfg.MaxWorkers != 2 {
+		t.Fatalf("unexpected [check]: profile=%q fail_on=%q max_workers=%d", cfg.Profile, cfg.FailOn, cfg.MaxWorkers)
+	}
+	if !cfg.Arch.CheckCycles || !cfg.Arch.ForbidReplace || len(cfg.Arch.AllowedReplaces) != 1 || cfg.Arch.AllowedReplaces[0] != "example.com/local" {
+		t.Fatalf("unexpected [arch]: %+v", cfg.Arch)
+	}
+	if cfg.Baseline != ".syubil-baseline.json" || !cfg.BaselineRatchet {
+		t.Fatalf("unexpected [baseline]: file=%q ratchet=%v", cfg.Baseline, cfg.BaselineRatchet)
+	}
+}

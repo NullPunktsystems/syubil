@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/NullPunktsystems/syubil/pkg/archcheck"
 	"github.com/NullPunktsystems/syubil/pkg/elfcheck"
 	"github.com/NullPunktsystems/syubil/pkg/extgate"
 	"github.com/NullPunktsystems/syubil/pkg/gitguard"
@@ -85,7 +86,8 @@ type Config struct {
 	TimeoutMS    int                   `json:"timeout_ms"`
 	CacheDir     string                `json:"cache_dir"`
 	NoCache      bool                  `json:"no_cache"`
-	Baseline     string                `json:"baseline,omitempty"`
+	Baseline        string                `json:"baseline,omitempty"`
+	BaselineRatchet bool                  `json:"baseline_ratchet,omitempty"`
 	FailOn       string                `json:"fail_on"` // "error" or "warning"
 	IncludeTests bool                  `json:"include_tests"`
 	Exclude      []string              `json:"exclude,omitempty"`
@@ -95,6 +97,7 @@ type Config struct {
 	Git           gitguard.Config        `json:"git"`
 	LineGuard     lineguard.Config       `json:"lineguard"`
 	Secrets       secretscan.Config      `json:"secrets"`
+	Arch          archcheck.ArchRules    `json:"arch"`
 	BinaryAudit   elfcheck.Config        `json:"binary_audit"`
 	ExternalGates []extgate.ExternalGate `json:"external_gates,omitempty"`
 }
@@ -137,6 +140,7 @@ func ForProfile(profile string) (*Config, error) {
 		Git:       gitguard.DefaultConfig(),
 		LineGuard: lineguard.DefaultConfig(),
 		Secrets:   secretscan.DefaultConfig(),
+		Arch:      archcheck.DefaultOptions().Rules,
 	}
 
 	switch name {

@@ -20,11 +20,17 @@
             golangci-lint
             git
           ];
+
+          shellHook = ''
+            if git rev-parse --git-dir >/dev/null 2>&1; then
+              git config core.hooksPath .githooks
+            fi
+          '';
         };
 
         packages.default = pkgs.buildGoModule {
           pname = "syubil";
-          version = "0.1.0";
+          version = "0.7.0";
           src = ./.;
           vendorHash = null;
           env.CGO_ENABLED = 0;

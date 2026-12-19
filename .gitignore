@@ -12,3 +12,6 @@ coverage.txt
 result
 result-*
 .direnv/
+
+# Syubil cache
+.syubil-cache/

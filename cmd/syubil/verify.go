@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NullPunktsystems/syubil/pkg/archcheck"
 	"github.com/NullPunktsystems/syubil/pkg/config"
 	"github.com/NullPunktsystems/syubil/pkg/elfcheck"
 	"github.com/NullPunktsystems/syubil/pkg/extgate"
@@ -108,6 +109,10 @@ func runVerify(args []string) int {
 
 	if mode != "pre-commit" {
 		jobs = append(jobs,
+			stepJob{
+				name: "archcheck",
+				fn:   func() verifyStepResult { return runVerifyArchCheck(absDir, cfg) },
+			},
 			stepJob{
 				name: "static-check",
 				fn:   func() verifyStepResult { return runVerifyStaticCheck(absDir, *configPath) },
@@ -285,6 +290,40 @@ func runVerifySecretScan(dir string, cfg *config.Config) verifyStepResult {
 		Status:     "PASS",
 		DurationMs: msSince(start),
 		Summary:    "0 secrets found (SYUBIL033)",
+	}
+}
+
+func runVerifyArchCheck(dir string, cfg *config.Config) verifyStepResult {
+	start := time.Now()
+	if !cfg.RuleEnabled(archcheck.RuleArchBoundary, "") {
+		return verifyStepResult{Name: "archcheck", Status: "SKIP", DurationMs: msSince(start), Summary: "SYUBIL024 disabled"}
+	}
+	rules := cfg.Arch
+	if !rules.CheckCycles && !rules.ForbidReplace && len(rules.Forbidden) == 0 && len(rules.Layers) == 0 && len(rules.Isolation) == 0 {
+		return verifyStepResult{Name: "archcheck", Status: "SKIP", DurationMs: msSince(start), Summary: "no [arch] rules configured"}
+	}
+	findings, err := archcheck.CheckDir(dir, archcheck.Options{Rules: rules})
+	if err != nil {
+		return verifyStepResult{Name: "archcheck", Status: "FAIL", DurationMs: msSince(start), Summary: err.Error()}
+	}
+	if len(findings) > 0 {
+		var details strings.Builder
+		for _, f := range findings {
+			fmt.Fprintf(&details, "%s:%d: %s\n", f.File, f.Line, f.Message)
+		}
+		return verifyStepResult{
+			Name:       "archcheck",
+			Status:     "FAIL",
+			DurationMs: msSince(start),
+			Summary:    fmt.Sprintf("%d architecture violation(s) (SYUBIL024)", len(findings)),
+			Details:    strings.TrimSpace(details.String()),
+		}
+	}
+	return verifyStepResult{
+		Name:       "archcheck",
+		Status:     "PASS",
+		DurationMs: msSince(start),
+		Summary:    fmt.Sprintf("0 violations (check_cycles=%t, forbid_replace=%t, SYUBIL024)", rules.CheckCycles, rules.ForbidReplace),
 	}
 }
 

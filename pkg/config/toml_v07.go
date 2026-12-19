@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/NullPunktsystems/syubil/pkg/archcheck"
 	"github.com/NullPunktsystems/syubil/pkg/elfcheck"
 	"github.com/NullPunktsystems/syubil/pkg/extgate"
 	"github.com/NullPunktsystems/syubil/pkg/gitguard"
@@ -66,6 +67,10 @@ func applyV07SectionKey(cfg *Config, section string, st *v07ParseState, key, val
 		return true, applyLineGuardOverrideKey(&cfg.LineGuard.Overrides[st.curLineOverride], key, val, lineNum)
 	case "secrets":
 		return true, applySecretsKey(&cfg.Secrets, key, val, lineNum)
+	case "arch":
+		return true, applyArchKey(&cfg.Arch, key, val, lineNum)
+	case "baseline":
+		return true, applyBaselineKey(cfg, key, val, lineNum)
 	case "secrets.rule":
 		if st.curSecretRule < 0 || st.curSecretRule >= len(cfg.Secrets.CustomRules) {
 			return true, fmt.Errorf("line %d: key outside [[secrets.rule]]", lineNum)
@@ -262,6 +267,52 @@ func applySecretRuleKey(r *secretscan.CustomRule, key, val string, lineNum int) 
 		r.Severity = report.Severity(strings.ToLower(s))
 	default:
 		return fmt.Errorf("line %d: unknown [[secrets.rule]] key %q", lineNum, key)
+	}
+	return nil
+}
+
+func applyArchKey(a *archcheck.ArchRules, key, val string, lineNum int) error {
+	switch key {
+	case "check_cycles":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.check_cycles: %w", lineNum, err)
+		}
+		a.CheckCycles = b
+	case "forbid_replace":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.forbid_replace: %w", lineNum, err)
+		}
+		a.ForbidReplace = b
+	case "allowed_replaces":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.allowed_replaces: %w", lineNum, err)
+		}
+		a.AllowedReplaces = arr
+	default:
+		return fmt.Errorf("line %d: unknown [arch] key %q", lineNum, key)
+	}
+	return nil
+}
+
+func applyBaselineKey(cfg *Config, key, val string, lineNum int) error {
+	switch key {
+	case "file", "path":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("line %d: baseline.%s: %w", lineNum, key, err)
+		}
+		cfg.Baseline = s
+	case "ratchet":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: baseline.ratchet: %w", lineNum, err)
+		}
+		cfg.BaselineRatchet = b
+	default:
+		return fmt.Errorf("line %d: unknown [baseline] key %q", lineNum, key)
 	}
 	return nil
 }
