@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/NullPunktsystems/syubil/pkg/report"
+	"github.com/NullPunktsystems/syubil/pkg/taint"
 )
 
 const (
@@ -183,6 +184,28 @@ func CheckFiles(fset *token.FileSet, pkgName string, files []*ast.File, opts Opt
 			}
 		}
 	}
+	// Inter-procedural callgraph taint analysis for SYUBIL012 (path traversal)
+	// and SYUBIL013 (command, SQL, and HTML injection).
+	if opts.RuleEnabled(RulePathTraversal) || opts.RuleEnabled(RuleInjection) {
+		seen := make(map[string]bool, len(out))
+		for _, f := range out {
+			seen[fmt.Sprintf("%s:%d:%s:%s", f.File, f.Line, f.RuleID, f.Kind)] = true
+		}
+		taintRes := taint.AnalyzeFiles(fset, pkgName, files)
+		for _, flow := range taintRes.Flows {
+			if !opts.RuleEnabled(flow.RuleID) {
+				continue
+			}
+			f := flow.ToFinding()
+			k := fmt.Sprintf("%s:%d:%s:%s", f.File, f.Line, f.RuleID, f.Kind)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, f)
+		}
+	}
+
 	sortFindings(out)
 	return out
 }

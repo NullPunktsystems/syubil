@@ -26,11 +26,12 @@ const (
 )
 
 type evalResult struct {
-	kind valueKind
-	f    domain.FloatInterval
-	i    domain.IntInterval
-	n    domain.Nullability
-	sym  string
+	kind    valueKind
+	f       domain.FloatInterval
+	i       domain.IntInterval
+	intType domain.IntType
+	n       domain.Nullability
+	sym     string
 }
 
 // funcSummary stores the contract and signature of a function in the package
@@ -56,6 +57,7 @@ type funcAnalyzer struct {
 	checks      int
 	seenKeys    map[string]bool
 	linearFacts []smt.Constraint
+	intTypes    map[string]domain.IntType
 }
 
 func (a *funcAnalyzer) addFinding(pos token.Pos, kind, msg, counterexample string) {
@@ -225,11 +227,12 @@ func (a *funcAnalyzer) evalIdent(st *domain.State, id *ast.Ident) evalResult {
 		}
 	}
 	return evalResult{
-		kind: k,
-		f:    st.GetFloat(id.Name),
-		i:    st.GetInt(id.Name),
-		n:    st.GetNull(id.Name),
-		sym:  id.Name,
+		kind:    k,
+		f:       st.GetFloat(id.Name),
+		i:       st.GetInt(id.Name),
+		intType: a.intTypeOfExpr(id),
+		n:       st.GetNull(id.Name),
+		sym:     id.Name,
 	}
 }
 
@@ -238,7 +241,8 @@ func (a *funcAnalyzer) evalUnary(st *domain.State, u *ast.UnaryExpr) evalResult 
 	switch u.Op {
 	case token.SUB:
 		if v.kind == valInt {
-			return evalResult{kind: valInt, i: v.i.Neg(), f: v.f.Neg()}
+			it := a.checkIntUnaryNegOverflow(u, v)
+			return evalResult{kind: valInt, i: v.i.Neg(), intType: it, f: v.f.Neg()}
 		}
 		return evalResult{kind: valFloat, f: v.f.Neg()}
 	case token.ADD:
@@ -297,11 +301,14 @@ func (a *funcAnalyzer) evalBinary(st *domain.State, b *ast.BinaryExpr) evalResul
 	if k == valInt {
 		switch b.Op {
 		case token.ADD:
-			return evalResult{kind: valInt, i: l.i.Add(r.i)}
+			it := a.checkIntBinaryOverflow(b, l, r)
+			return evalResult{kind: valInt, i: l.i.Add(r.i), intType: it}
 		case token.SUB:
-			return evalResult{kind: valInt, i: l.i.Sub(r.i)}
+			it := a.checkIntBinaryOverflow(b, l, r)
+			return evalResult{kind: valInt, i: l.i.Sub(r.i), intType: it}
 		case token.MUL:
-			return evalResult{kind: valInt, i: l.i.Mul(r.i)}
+			it := a.checkIntBinaryOverflow(b, l, r)
+			return evalResult{kind: valInt, i: l.i.Mul(r.i), intType: it}
 		case token.QUO, token.REM:
 			if a.fc.NoDivZero {
 				a.checks++
@@ -397,13 +404,9 @@ func (a *funcAnalyzer) evalCall(st *domain.State, call *ast.CallExpr) evalResult
 				}
 				return evalResult{kind: valFloat, f: arg.f, sym: arg.sym}
 			}
-		case "int", "int64", "int32":
+		case "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "byte", "rune":
 			if len(call.Args) == 1 {
-				arg := a.evalExpr(st, call.Args[0])
-				if arg.kind == valInt {
-					return arg
-				}
-				return evalResult{kind: valInt, i: domain.IntTop(), sym: arg.sym}
+				return a.evalIntCast(st, call, domain.ParseIntType(id.Name))
 			}
 		}
 

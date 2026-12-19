@@ -404,7 +404,7 @@ func checkOnePackage(
 				fileBytes[filepath.Base(p)] = data
 			}
 		}
-		cacheKey = cache.KeyForPackage(fileBytes, "v0.3-check:"+cfgHash)
+		cacheKey = cache.KeyForPackage(fileBytes, "v0.4-check:"+cfgHash)
 		var cached cachedPkgResult
 		if store.Get(cacheKey, &cached) {
 			return struct {

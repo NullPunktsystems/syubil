@@ -69,6 +69,8 @@ func Extract(fset *token.FileSet, fn *ast.FuncDecl) (*FuncContract, []Diagnostic
 			fc.NoOOB = true
 		case KindNoNil:
 			fc.NoNil = true
+		case KindNoOverflow:
+			fc.NoOverflow = true
 		}
 	}
 

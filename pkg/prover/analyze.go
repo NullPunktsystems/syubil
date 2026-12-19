@@ -58,8 +58,17 @@ func (a *funcAnalyzer) seedEntryState() *domain.State {
 			if k == valUnknown {
 				k = kindFromTypeExpr(field.Type)
 			}
+			it := a.intTypeOfExpr(field.Type)
+			if it == domain.IntTypeUnknown {
+				it = intTypeFromTypeAST(field.Type)
+			}
 			for _, name := range field.Names {
-				a.seedVar(st, name.Name, k)
+				if k == valInt && it != domain.IntTypeUnknown {
+					a.setVarIntType(name.Name, it)
+					st.SetInt(name.Name, it.DefaultIntInterval())
+				} else {
+					a.seedVar(st, name.Name, k)
+				}
 			}
 		}
 	}
@@ -188,9 +197,13 @@ func (a *funcAnalyzer) walkDeclStmt(st *domain.State, ds *ast.DeclStmt) *domain.
 			continue
 		}
 		declKind := kindFromTypeExpr(vs.Type)
+		declIntType := intTypeFromTypeAST(vs.Type)
 		for idx, name := range vs.Names {
 			if name.Name == "_" {
 				continue
+			}
+			if declIntType != domain.IntTypeUnknown {
+				a.setVarIntType(name.Name, declIntType)
 			}
 			if idx < len(vs.Values) {
 				val := a.evalExpr(st, vs.Values[idx])
@@ -286,6 +299,7 @@ func (a *funcAnalyzer) walkIncDecStmt(st *domain.State, inc *ast.IncDecStmt) *do
 	if !ok {
 		return st
 	}
+	a.checkIntIncDecOverflow(st, inc, id.Name)
 	a.linearFacts = killSMTVar(a.linearFacts, id.Name)
 	cur := st.GetInt(id.Name)
 	if inc.Tok == token.INC {
@@ -304,6 +318,9 @@ func (a *funcAnalyzer) bindVar(st *domain.State, name string, val evalResult) {
 		st.SetFloat(name, val.f)
 	case valInt:
 		st.SetInt(name, val.i)
+		if val.intType != domain.IntTypeUnknown {
+			a.setVarIntType(name, val.intType)
+		}
 	case valPtr:
 		st.SetNull(name, val.n)
 	case valSlice:

@@ -17,7 +17,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -30,6 +30,12 @@ func run(args []string) int {
 			return runCheck(args[1:])
 		case "test":
 			return runTest(args[1:])
+		case "fix":
+			return runFix(args[1:])
+		case "watch":
+			return runWatch(args[1:])
+		case "doctor":
+			return runDoctor(args[1:])
 		case "init":
 			return runInit(args[1:])
 		case "baseline":
@@ -50,7 +56,7 @@ func runProve(args []string) int {
 	verbose := fs.Bool("v", false, "print every proved function")
 	showVersion := fs.Bool("version", false, "print syubil version and exit")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage:\n  syubil check [flags] [paths...]\n  syubil test [flags] [paths...]\n  syubil init [--force] [syubil.toml]\n  syubil baseline [flags] [paths...]\n  syubil [flags] [packages or .go files]\n  syubil lockcheck [flags] [dirs...]\n  syubil infer [flags] [paths...]\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n  syubil check [flags] [paths...]\n  syubil test [flags] [paths...]\n  syubil fix [--dry-run|--write] [flags] [paths...]\n  syubil watch [--interval 250ms] [flags] [paths...]\n  syubil doctor [--install] [dir]\n  syubil init [--force] [syubil.toml]\n  syubil baseline [flags] [paths...]\n  syubil [flags] [packages or .go files]\n  syubil lockcheck [flags] [dirs...]\n  syubil infer [flags] [paths...]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
