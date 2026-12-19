@@ -135,6 +135,14 @@ Run `syubil check` and `syubil test` on any Go project (single-module, `go.work`
 ./syubil doctor
 ./syubil doctor --install
 
+# AST mutation testing (isolated temp overlay + static prover & go test kill score)
+./syubil mutate ./...
+./syubil mutate --static-only --min-score 80 ./pkg/prover
+
+# Git-diff-aware PR verification gate (touched functions + transitive callers, zero legacy noise)
+./syubil diff origin/main
+./syubil diff --base origin/main --sarif > pr.sarif
+
 # Focused subcommands
 ./syubil -v ./examples/aerospace
 ./syubil lockcheck ./...
@@ -169,13 +177,15 @@ Every package is 100% pure Go with zero third-party dependencies:
 - `pkg/taint`: Fast intra-package callgraph-backed inter-procedural taint engine tracing untrusted inputs across helper calls into filesystem, command, SQL, and HTML sinks while recognizing real sanitizers (`filepath.Rel`+boundary check, `filepath.IsLocal`, `strconv.Atoi`/`ParseFloat`, `O_NOFOLLOW`, `html.EscapeString`).
 - `pkg/security`: Static security provers (`SYUBIL012`..`SYUBIL016`) backed by `pkg/taint` for cross-function path traversal & injection plus weak crypto, timing leaks, HTTP DoS timeout traps, and hardcoded secrets.
 - `pkg/fixer`: AST-guided safe auto-fixer generating unified diffs and `gofmt`-verified surgical edits for `SYUBIL003`, `SYUBIL006`, and `SYUBIL009`.
+- `pkg/mutation`: Pure-Go AST mutation testing engine (`<`/`<=`/`>`/`>=`, `==`/`!=`, `+`/`-`, `&&`/`||`, early-return guards) running in isolated `go test -overlay` sandboxes with static contract kills and exact Mutation Kill Score %.
+- `pkg/diff`: Git-diff-aware PR gate mapping changed lines to touched functions + intra-package transitive callers, filtering legacy noise, and computing touched contract coverage %.
 - `pkg/concurrency`: Static concurrency provers (`SYUBIL017`..`SYUBIL020`) catching data races, WaitGroup/channel misuse, lock copy-by-value & `defer Unlock` in loops, and timer/handle leaks.
 - `pkg/testengine`: Contract-guided adversarial boundary vector generator (`NaN`, `+/-Inf`, `-0.0`, `MinInt64`/`MaxInt64`, invalid UTF-8) with counterexample shrinking, `*_syubil_gen_test.go` generation, and two-stage static fail-fast + parallel `go test -json` runner with flake detection, timing leaderboard, and JUnit XML output.
 - `pkg/config`: Zero-dependency `syubil.toml` parser with profiles (`strict`, `balanced`, `fast`, `ci`, `security`), all 20 rules, `[test]` config section, `**` glob excludes, path overrides, and deterministic config hashing.
 - `pkg/cache`: Thread-safe SHA-256 content-addressed incremental disk cache (`.syubil-cache`) with atomic writes (`271 ns/op`, `0 allocs/op` on warm cache hits).
 - `pkg/workspace`: Universal multi-module workspace loader (`go.work`, nested `go.mod`, build tags, vendor skip, graceful CGo AST fallback).
 - `pkg/report`: Terminal proof ledger with snippets, per-rule ASCII summary tables, deterministic JSON, GitHub Code Scanning SARIF 2.1.0, JUnit XML, GitHub Actions annotations, and incremental baseline filtering.
-- `cmd/syubil`: Standalone CLI wiring `check`, `test`, `fix`, `watch`, `doctor`, `init`, `baseline`, `prove`, `lockcheck`, and `infer`.
+- `cmd/syubil`: Standalone CLI wiring `check`, `test`, `fix`, `watch`, `doctor`, `mutate`, `diff`, `init`, `baseline`, `prove`, `lockcheck`, and `infer`.
 
 ## Benchmarks
 
