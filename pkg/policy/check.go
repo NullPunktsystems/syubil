@@ -128,6 +128,7 @@ func CheckDir(dir string, p *Policy) ([]report.Finding, error) {
 		return nil, err
 	}
 	findings = append(findings, v2Findings...)
+	findings = append(findings, checkV3Rules(files, p, cache)...)
 	if len(p.FileRules) > 0 {
 		findings = append(findings, checkFileRules(files, p.FileRules, cache)...)
 	}
