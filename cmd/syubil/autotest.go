@@ -18,6 +18,9 @@ func runAutoTest(args []string) int {
 	race := fs.Bool("race", true, "run synthesized tests with Go -race detector")
 	timeout := fs.Duration("timeout", 10*time.Second, "per-package execution timeout")
 	maxCases := fs.Int("max-cases", 32, "maximum synthesized cases per function")
+	cacheDir := fs.String("cache-dir", "", "directory for incremental auto-test result cache")
+	noCache := fs.Bool("no-cache", false, "disable incremental auto-test result cache")
+	noInline := fs.Bool("no-inline", false, "disable inline //syubil:case/table/prop evaluation")
 	jsonOut := fs.Bool("json", false, "emit JSON report")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -40,6 +43,9 @@ func runAutoTest(args []string) int {
 		Race:     *race,
 		Timeout:  *timeout,
 		MaxCases: *maxCases,
+		CacheDir: *cacheDir,
+		NoCache:  *noCache,
+		NoInline: *noInline,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "syubil auto-test: %v\n", err)
@@ -59,8 +65,8 @@ func runAutoTest(args []string) int {
 	if *dryRun {
 		fmt.Printf("DRY-RUN auto-test: %d packages, %d synthesized cases\n", len(rep.Packages), rep.TotalCases)
 		for _, p := range rep.Packages {
-			fmt.Printf("  %-20s funcs=%d props=%d lifecycles=%d cases=%d\n",
-				p.PkgName, p.BoundaryFuncs, len(p.Properties), len(p.LifecycleTypes), p.TotalCases)
+			fmt.Printf("  %-20s funcs=%d props=%d lifecycles=%d inline=%d cases=%d\n",
+				p.PkgName, p.BoundaryFuncs, len(p.Properties), len(p.LifecycleTypes), p.InlineDirectives, p.TotalCases)
 		}
 		return 0
 	}
@@ -69,8 +75,8 @@ func runAutoTest(args []string) int {
 		fmt.Printf("FAIL [%s] %s.%s: %s\n  Repro: %s\n", f.Kind, f.Package, f.Function, f.Message, f.Repro)
 	}
 	if len(rep.Failures) == 0 {
-		fmt.Printf("PASS auto-test: %d packages, %d cases (race=%v) in %.2f ms\n",
-			len(rep.Packages), rep.TotalCases, rep.Race, rep.ElapsedMs)
+		fmt.Printf("PASS auto-test: %d packages (%d cached), %d cases (%d fasteval, race=%v) in %.2f ms\n",
+			len(rep.Packages), rep.CachedPackages, rep.TotalCases, rep.FastEvalCases, rep.Race, rep.ElapsedMs)
 		return 0
 	}
 	fmt.Printf("FAIL auto-test: %d failures across %d packages (%d cases, race=%v) in %.2f ms\n",

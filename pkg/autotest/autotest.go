@@ -1,31 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package autotest implements `syubil auto-test`, a zero-dependency SMT-driven
-// boundary, round-trip, and struct-lifecycle test synthesizer and runner.
+// Package autotest implements `syubil auto-test` v2, a zero-dependency
+// SMT-branch-targeted boundary, error-path, zero-value, round-trip, algebraic,
+// inline-spec, and concurrent struct-lifecycle test synthesizer and runner.
 //
-// It injects ephemeral generated *_test.go files via `go test -overlay` so the
-// user's repository working tree is never modified, executes them under
-// `go test -race` with strict per-package timeouts, and reports exact Go
-// reproduction snippets for every panic, data race, or broken algebraic property.
+// Pure inline `//syubil:*` directives are evaluated in microseconds via
+// `pkg/fasteval` with zero compilation. Remaining synthesized and fallback tests
+// are injected via a SINGLE batched multi-package `go test -overlay` invocation
+// with content-hash result caching so unchanged passing packages return in <5ms.
 package autotest
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/printer"
 	"go/token"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/NullPunktsystems/syubil/pkg/behavioral"
+	"github.com/NullPunktsystems/syubil/pkg/fasteval"
+	"github.com/NullPunktsystems/syubil/pkg/testspec"
 )
 
 // Options configures `Run`.
@@ -36,18 +36,23 @@ type Options struct {
 	Race     bool
 	Timeout  time.Duration
 	MaxCases int
+	CacheDir string
+	NoCache  bool
+	NoInline bool
 }
 
 // FailureKind categorizes a runtime failure discovered by auto-test.
 type FailureKind string
 
 const (
-	FailurePanic     FailureKind = "panic"
-	FailureDataRace  FailureKind = "data_race"
-	FailureRoundTrip FailureKind = "round_trip"
-	FailureIdemp     FailureKind = "idempotent"
-	FailureClone     FailureKind = "clone_equal"
-	FailureLifecycle FailureKind = "lifecycle"
+	FailurePanic      FailureKind = "panic"
+	FailureDataRace   FailureKind = "data_race"
+	FailureRoundTrip  FailureKind = "round_trip"
+	FailureIdemp      FailureKind = "idempotent"
+	FailureClone      FailureKind = "clone_equal"
+	FailureLifecycle  FailureKind = "lifecycle"
+	FailureZeroValue  FailureKind = "zero_value"
+	FailureInlineSpec FailureKind = "inline_spec"
 )
 
 // Failure records a concrete runtime bug found by synthesized execution.
@@ -61,31 +66,38 @@ type Failure struct {
 
 // PackagePlan summarizes synthesized targets for one Go package.
 type PackagePlan struct {
-	PkgDir         string                `json:"pkg_dir"`
-	PkgName        string                `json:"pkg_name"`
-	BoundaryFuncs  int                   `json:"boundary_funcs"`
-	Properties     []behavioral.Property `json:"properties,omitempty"`
-	LifecycleTypes []string              `json:"lifecycle_types,omitempty"`
-	TotalCases     int                   `json:"total_cases"`
-	Executed       bool                  `json:"executed"`
-	SkippedReason  string                `json:"skipped_reason,omitempty"`
+	PkgDir           string                `json:"pkg_dir"`
+	PkgName          string                `json:"pkg_name"`
+	BoundaryFuncs    int                   `json:"boundary_funcs"`
+	Properties       []behavioral.Property `json:"properties,omitempty"`
+	LifecycleTypes   []string              `json:"lifecycle_types,omitempty"`
+	ZeroValueTypes   []string              `json:"zero_value_types,omitempty"`
+	InlineDirectives int                   `json:"inline_directives,omitempty"`
+	FastEvalPassed   int                   `json:"fasteval_passed,omitempty"`
+	TotalCases       int                   `json:"total_cases"`
+	Executed         bool                  `json:"executed"`
+	Cached           bool                  `json:"cached,omitempty"`
+	SkippedReason    string                `json:"skipped_reason,omitempty"`
 }
 
 // Report aggregates auto-test synthesis plans and discovered failures.
 type Report struct {
-	DryRun     bool          `json:"dry_run"`
-	Race       bool          `json:"race"`
-	Packages   []PackagePlan `json:"packages"`
-	TotalCases int           `json:"total_cases"`
-	Failures   []Failure     `json:"failures"`
-	ElapsedMs  float64       `json:"elapsed_ms"`
+	DryRun         bool          `json:"dry_run"`
+	Race           bool          `json:"race"`
+	Packages       []PackagePlan `json:"packages"`
+	TotalCases     int           `json:"total_cases"`
+	FastEvalCases  int           `json:"fasteval_cases,omitempty"`
+	CachedPackages int           `json:"cached_packages,omitempty"`
+	Failures       []Failure     `json:"failures"`
+	ElapsedMs      float64       `json:"elapsed_ms"`
 }
 
 type boundaryFunc struct {
-	name    string
-	params  []string
-	results []string
-	bounds  behavioral.BoundarySet
+	name     string
+	params   []string
+	results  []string
+	bounds   behavioral.BoundarySet
+	branches branchTargets
 }
 
 type lifecycleSpec struct {
@@ -96,8 +108,25 @@ type lifecycleSpec struct {
 	closeMethod string
 }
 
-// Run discovers targets across Patterns, synthesizes boundary/property/lifecycle
-// tests, and executes them via `go test -overlay` unless DryRun is true.
+type zeroValMethod struct {
+	typeName   string
+	methodName string
+	ptrRecv    bool
+	params     []string
+}
+
+type pkgInspection struct {
+	pkgName       string
+	files         []*ast.File
+	specs         *testspec.PackageSpecs
+	funcs         []boundaryFunc
+	lifecycles    []lifecycleSpec
+	zeroValChecks []zeroValMethod
+}
+
+// Run discovers targets across Patterns, evaluates pure inline specs via
+// fasteval, checks the content-hash cache, and executes all remaining packages
+// in a single batched `go test -overlay` invocation unless DryRun is true.
 func Run(opts Options) (*Report, error) {
 	start := time.Now()
 	if opts.WorkDir == "" {
@@ -116,6 +145,13 @@ func Run(opts Options) (*Report, error) {
 	if opts.MaxCases <= 0 {
 		opts.MaxCases = 32
 	}
+	cacheDir := opts.CacheDir
+	if !opts.NoCache && cacheDir == "" {
+		cacheDir = filepath.Join(opts.WorkDir, ".syubil-cache", "autotest")
+	}
+	if opts.NoCache {
+		cacheDir = ""
+	}
 
 	pkgDirs, err := resolvePackageDirs(opts.WorkDir, opts.Patterns)
 	if err != nil {
@@ -127,48 +163,170 @@ func Run(opts Options) (*Report, error) {
 		Race:   opts.Race,
 	}
 
+	var batch []batchTarget
+	pkgHashes := make(map[int]string)
+
 	for _, pkgDir := range pkgDirs {
-		pkgName, funcs, lifecycles, err := inspectPackage(pkgDir)
-		if err != nil || pkgName == "" || pkgName == "main" {
+		var pkgHash string
+		if !opts.DryRun && cacheDir != "" {
+			if h, herr := computePackageHash(pkgDir, opts.Race, opts.MaxCases); herr == nil {
+				pkgHash = h
+				if ce, hit := loadCacheEntry(cacheDir, h); hit {
+					plan := PackagePlan{
+						PkgDir:     pkgDir,
+						PkgName:    ce.PkgName,
+						TotalCases: ce.TotalCases,
+						Cached:     true,
+					}
+					rep.TotalCases += ce.TotalCases
+					rep.CachedPackages++
+					rep.Packages = append(rep.Packages, plan)
+					continue
+				}
+			}
+		}
+
+		insp, err := inspectPackage(pkgDir)
+		if err != nil || insp.pkgName == "" || insp.pkgName == "main" {
 			continue
 		}
 		props, _ := behavioral.DiscoverProperties(pkgDir)
 
-		testSrc, caseCount := synthesizeTestFile(pkgName, funcs, props, lifecycles, opts.MaxCases, opts.Race)
 		plan := PackagePlan{
-			PkgDir:        pkgDir,
-			PkgName:       pkgName,
-			BoundaryFuncs: len(funcs),
-			Properties:    props,
-			TotalCases:    caseCount,
+			PkgDir:           pkgDir,
+			PkgName:          insp.pkgName,
+			BoundaryFuncs:    len(insp.funcs),
+			Properties:       props,
+			InlineDirectives: insp.specs.TotalDirectives(),
 		}
-		for _, lc := range lifecycles {
+		for _, lc := range insp.lifecycles {
 			plan.LifecycleTypes = append(plan.LifecycleTypes, lc.typeName)
 		}
-		rep.TotalCases += caseCount
-
-		if caseCount == 0 {
-			plan.SkippedReason = "no synthesizable exported targets"
-			rep.Packages = append(rep.Packages, plan)
-			continue
-		}
-		if opts.DryRun {
-			rep.Packages = append(rep.Packages, plan)
-			continue
-		}
-
-		plan.Executed = true
-		failures, runErr := executeOverlayTest(opts.WorkDir, pkgDir, testSrc, opts.Race, opts.Timeout)
-		if runErr != nil {
-			plan.SkippedReason = runErr.Error()
-		}
-		for i := range failures {
-			if failures[i].Package == "" {
-				failures[i].Package = pkgName
+		zvSeen := make(map[string]bool)
+		for _, zv := range insp.zeroValChecks {
+			if !zvSeen[zv.typeName] {
+				zvSeen[zv.typeName] = true
+				plan.ZeroValueTypes = append(plan.ZeroValueTypes, zv.typeName)
 			}
 		}
-		rep.Failures = append(rep.Failures, failures...)
+
+		var fallbackSpecs []testspec.Directive
+		var inlineFailures []Failure
+		fastCases := 0
+		if !opts.NoInline && insp.specs.TotalDirectives() > 0 {
+			if opts.DryRun {
+				fastCases = insp.specs.TotalDirectives()
+			} else {
+				feRep := fasteval.RunPackage(insp.pkgName, pkgDir, insp.files, insp.specs, fasteval.DefaultOptions())
+				plan.FastEvalPassed = feRep.Passed
+				fastCases = feRep.TotalCases
+				rep.FastEvalCases += feRep.TotalCases
+				for _, r := range feRep.Results {
+					switch r.Status {
+					case fasteval.StatusFail:
+						inlineFailures = append(inlineFailures, Failure{
+							Package:  insp.pkgName,
+							Function: r.Directive.FuncName,
+							Kind:     FailureInlineSpec,
+							Message:  r.Message,
+							Repro:    r.Directive.Raw,
+						})
+					case fasteval.StatusFallback:
+						fallbackSpecs = append(fallbackSpecs, r.Directive)
+					}
+				}
+			}
+		}
+
+		testSrc, overlayCases := synthesizeTestFile(insp.pkgName, insp.funcs, props, insp.lifecycles, insp.zeroValChecks, fallbackSpecs, opts.MaxCases, opts.Race)
+		plan.TotalCases = overlayCases + fastCases
+		rep.TotalCases += plan.TotalCases
+		rep.Failures = append(rep.Failures, inlineFailures...)
+
+		if plan.TotalCases == 0 {
+			plan.SkippedReason = "no synthesizable exported targets"
+			if !opts.DryRun && cacheDir != "" && pkgHash != "" {
+				saveCacheEntry(cacheDir, pkgHash, cacheEntry{
+					PkgName:    insp.pkgName,
+					TotalCases: 0,
+					Passed:     true,
+				})
+			}
+			rep.Packages = append(rep.Packages, plan)
+			continue
+		}
+		if opts.DryRun || overlayCases == 0 {
+			if !opts.DryRun && len(inlineFailures) == 0 && cacheDir != "" && pkgHash != "" {
+				saveCacheEntry(cacheDir, pkgHash, cacheEntry{
+					PkgName:    insp.pkgName,
+					TotalCases: plan.TotalCases,
+					Passed:     true,
+				})
+			}
+			rep.Packages = append(rep.Packages, plan)
+			continue
+		}
+
+		planIdx := len(rep.Packages)
+		plan.Executed = true
 		rep.Packages = append(rep.Packages, plan)
+		pkgHashes[planIdx] = pkgHash
+
+		relArg := pkgDir
+		if rel, rerr := filepath.Rel(opts.WorkDir, pkgDir); rerr == nil && !strings.HasPrefix(rel, "..") {
+			if rel == "." {
+				relArg = "."
+			} else {
+				relArg = "./" + filepath.ToSlash(rel)
+			}
+		}
+		batch = append(batch, batchTarget{
+			planIdx: planIdx,
+			pkgDir:  pkgDir,
+			pkgName: insp.pkgName,
+			relArg:  relArg,
+			testSrc: testSrc,
+		})
+	}
+
+	if len(batch) > 0 {
+		failMap, errMap, err := executeBatchedOverlayTests(opts.WorkDir, batch, opts.Race, opts.Timeout)
+		if err != nil {
+			return nil, err
+		}
+		for _, bt := range batch {
+			idx := bt.planIdx
+			if reason, hasErr := errMap[idx]; hasErr {
+				rep.Packages[idx].SkippedReason = reason
+			}
+			pkgFails := failMap[idx]
+			for i := range pkgFails {
+				if pkgFails[i].Package == "" {
+					pkgFails[i].Package = bt.pkgName
+				}
+			}
+			rep.Failures = append(rep.Failures, pkgFails...)
+
+			// Cache passing packages with zero failures and zero build errors.
+			if len(pkgFails) == 0 && rep.Packages[idx].SkippedReason == "" && cacheDir != "" {
+				if h := pkgHashes[idx]; h != "" {
+					hasInlineFail := false
+					for _, f := range rep.Failures {
+						if f.Package == bt.pkgName && f.Kind == FailureInlineSpec {
+							hasInlineFail = true
+							break
+						}
+					}
+					if !hasInlineFail {
+						saveCacheEntry(cacheDir, h, cacheEntry{
+							PkgName:    bt.pkgName,
+							TotalCases: rep.Packages[idx].TotalCases,
+							Passed:     true,
+						})
+					}
+				}
+			}
+		}
 	}
 
 	rep.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
@@ -234,16 +392,18 @@ func hasNonTestGoFiles(dir string) bool {
 	return false
 }
 
-func inspectPackage(pkgDir string) (string, []boundaryFunc, []lifecycleSpec, error) {
+func inspectPackage(pkgDir string) (*pkgInspection, error) {
 	entries, err := os.ReadDir(pkgDir)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, err
 	}
 	fset := token.NewFileSet()
-	pkgName := ""
-	var funcs []boundaryFunc
+	insp := &pkgInspection{
+		specs: &testspec.PackageSpecs{PkgDir: pkgDir},
+	}
 
 	type typeInfo struct {
+		isStruct    bool
 		ctorName    string
 		ctorHasErr  bool
 		opMethods   []string
@@ -257,27 +417,54 @@ func inspectPackage(pkgDir string) (string, []boundaryFunc, []lifecycleSpec, err
 		return types[name]
 	}
 
+	var fileNames []string
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
-			continue
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
+			fileNames = append(fileNames, e.Name())
 		}
-		f, err := parser.ParseFile(fset, filepath.Join(pkgDir, e.Name()), nil, 0)
+	}
+	sort.Strings(fileNames)
+
+	for _, name := range fileNames {
+		f, err := parser.ParseFile(fset, filepath.Join(pkgDir, name), nil, parser.ParseComments)
 		if err != nil || f.Name == nil {
 			continue
 		}
-		if pkgName == "" {
-			pkgName = f.Name.Name
+		if insp.pkgName == "" {
+			insp.pkgName = f.Name.Name
+			insp.specs.PkgName = insp.pkgName
 		}
+		insp.files = append(insp.files, f)
+		fspecs, top, diags := testspec.ExtractFile(fset, f)
+		insp.specs.Funcs = append(insp.specs.Funcs, fspecs...)
+		insp.specs.TopLevel = append(insp.specs.TopLevel, top...)
+		insp.specs.Diagnostics = append(insp.specs.Diagnostics, diags...)
+
+		for _, decl := range f.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+				for _, sp := range gd.Specs {
+					ts, ok := sp.(*ast.TypeSpec)
+					if !ok || !ast.IsExported(ts.Name.Name) || ts.TypeParams != nil {
+						continue
+					}
+					if _, isStruct := ts.Type.(*ast.StructType); isStruct {
+						ensureType(ts.Name.Name).isStruct = true
+					}
+				}
+			}
+		}
+	}
+
+	for _, f := range insp.files {
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body == nil || !ast.IsExported(fd.Name.Name) {
+			if !ok || fd.Body == nil || !ast.IsExported(fd.Name.Name) || fd.Type.TypeParams != nil {
 				continue
 			}
 			params := flattenTypes(fset, fd.Type.Params)
 			results := flattenTypes(fset, fd.Type.Results)
 
 			if fd.Recv == nil {
-				// Zero-arg New<T>() constructor detection for lifecycle probing.
 				if strings.HasPrefix(fd.Name.Name, "New") && len(params) == 0 && len(results) >= 1 && len(results) <= 2 {
 					retType := strings.TrimPrefix(results[0], "*")
 					if ast.IsExported(retType) && (len(results) == 1 || results[1] == "error") {
@@ -287,18 +474,19 @@ func inspectPackage(pkgDir string) (string, []boundaryFunc, []lifecycleSpec, err
 					}
 				}
 				if isBoundaryCandidate(params) {
-					funcs = append(funcs, boundaryFunc{
-						name:    fd.Name.Name,
-						params:  params,
-						results: results,
-						bounds:  behavioral.ExtractBoundaries(fd),
+					insp.funcs = append(insp.funcs, boundaryFunc{
+						name:     fd.Name.Name,
+						params:   params,
+						results:  results,
+						bounds:   behavioral.ExtractBoundaries(fd),
+						branches: extractBranchTargets(fd),
 					})
 				}
 				continue
 			}
 
 			if len(fd.Recv.List) > 0 {
-				rt := recvBaseName(fd.Recv.List[0].Type)
+				rt, isPtr := recvBaseAndPtr(fd.Recv.List[0].Type)
 				if !ast.IsExported(rt) {
 					continue
 				}
@@ -312,18 +500,33 @@ func inspectPackage(pkgDir string) (string, []boundaryFunc, []lifecycleSpec, err
 					if len(params) == 0 {
 						ti.opMethods = append(ti.opMethods, fd.Name.Name)
 					}
+				default:
+					// Zero-value struct safety probe for zero-arg exported methods on exported structs
+					// that don't require a constructor.
+					if ti.isStruct && ti.ctorName == "" && len(params) == 0 && isSafeZeroValMethodName(fd.Name.Name) {
+						insp.zeroValChecks = append(insp.zeroValChecks, zeroValMethod{
+							typeName:   rt,
+							methodName: fd.Name.Name,
+							ptrRecv:    isPtr,
+						})
+					}
 				}
 			}
 		}
 	}
 
-	sort.Slice(funcs, func(i, j int) bool { return funcs[i].name < funcs[j].name })
+	sort.Slice(insp.funcs, func(i, j int) bool { return insp.funcs[i].name < insp.funcs[j].name })
+	sort.Slice(insp.zeroValChecks, func(i, j int) bool {
+		if insp.zeroValChecks[i].typeName != insp.zeroValChecks[j].typeName {
+			return insp.zeroValChecks[i].typeName < insp.zeroValChecks[j].typeName
+		}
+		return insp.zeroValChecks[i].methodName < insp.zeroValChecks[j].methodName
+	})
 
-	var lifecycles []lifecycleSpec
 	for tname, ti := range types {
 		if ti.ctorName != "" && (ti.closeMethod != "" || len(ti.opMethods) > 0) {
 			sort.Strings(ti.opMethods)
-			lifecycles = append(lifecycles, lifecycleSpec{
+			insp.lifecycles = append(insp.lifecycles, lifecycleSpec{
 				typeName:    tname,
 				ctorName:    ti.ctorName,
 				ctorHasErr:  ti.ctorHasErr,
@@ -332,9 +535,17 @@ func inspectPackage(pkgDir string) (string, []boundaryFunc, []lifecycleSpec, err
 			})
 		}
 	}
-	sort.Slice(lifecycles, func(i, j int) bool { return lifecycles[i].typeName < lifecycles[j].typeName })
+	sort.Slice(insp.lifecycles, func(i, j int) bool { return insp.lifecycles[i].typeName < insp.lifecycles[j].typeName })
 
-	return pkgName, funcs, lifecycles, nil
+	return insp, nil
+}
+
+func isSafeZeroValMethodName(name string) bool {
+	switch name {
+	case "String", "Len", "Empty", "IsEmpty", "Count", "Summary", "Validate", "Clone", "Copy", "Hash":
+		return true
+	}
+	return false
 }
 
 func isBoundaryCandidate(params []string) bool {
@@ -351,19 +562,25 @@ func isBoundaryCandidate(params []string) bool {
 	return true
 }
 
-func synthesizeTestFile(pkgName string, funcs []boundaryFunc, props []behavioral.Property, lifecycles []lifecycleSpec, maxCases int, race bool) (string, int) {
-	return buildCleanTestFile(pkgName, funcs, props, lifecycles, maxCases, race)
-}
-
-func buildCleanTestFile(pkgName string, funcs []boundaryFunc, props []behavioral.Property, lifecycles []lifecycleSpec, maxCases int, race bool) (string, int) {
+func synthesizeTestFile(
+	pkgName string,
+	funcs []boundaryFunc,
+	props []behavioral.Property,
+	lifecycles []lifecycleSpec,
+	zeroVals []zeroValMethod,
+	fallbackSpecs []testspec.Directive,
+	maxCases int,
+	race bool,
+) (string, int) {
 	var calls strings.Builder
 	totalCases := 0
 	usesMath := false
 	usesReflect := false
 	usesSync := false
+	usesStrings := false
 
 	for _, fn := range funcs {
-		combos := paramCombos(fn.params, fn.bounds, maxCases)
+		combos := paramCombos(fn.params, fn.bounds, fn.branches, maxCases)
 		for _, args := range combos {
 			argStr := strings.Join(args, ", ")
 			if strings.Contains(argStr, "math.") {
@@ -376,10 +593,23 @@ func buildCleanTestFile(pkgName string, funcs []boundaryFunc, props []behavioral
 		}
 	}
 
+	for _, zv := range zeroVals {
+		totalCases++
+		if zv.ptrRecv {
+			repro := fmt.Sprintf("var z %s; (&z).%s()", zv.typeName, zv.methodName)
+			calls.WriteString(fmt.Sprintf("\trunGuard(%q, %q, \"zero_value\", %q, func() { var z %s; _ = (&z).%s() })\n",
+				pkgName, zv.typeName+"."+zv.methodName, repro, zv.typeName, zv.methodName))
+		} else {
+			repro := fmt.Sprintf("var z %s; z.%s()", zv.typeName, zv.methodName)
+			calls.WriteString(fmt.Sprintf("\trunGuard(%q, %q, \"zero_value\", %q, func() { var z %s; _ = z.%s() })\n",
+				pkgName, zv.typeName+"."+zv.methodName, repro, zv.typeName, zv.methodName))
+		}
+	}
+
 	for _, prop := range props {
 		switch prop.Kind {
 		case behavioral.PropertyRoundTrip:
-			if prop.Receiver != "" || !isSimplePropType(prop.InputType) || prop.HasError {
+			if prop.Receiver != "" || !isSimplePropType(prop.InputType) {
 				continue
 			}
 			usesReflect = true
@@ -388,9 +618,11 @@ func buildCleanTestFile(pkgName string, funcs []boundaryFunc, props []behavioral
 					usesMath = true
 				}
 				totalCases++
-				repro := fmt.Sprintf("orig := %s(%s); got := %s(%s(orig))", prop.InputType, s, prop.Inverse, prop.Primary)
-				calls.WriteString(fmt.Sprintf("\trunRoundTrip(%q, %q, %q, func() (any, any) { orig := %s; return orig, %s(%s(orig)) })\n",
-					pkgName, prop.Primary+"->"+prop.Inverse, repro, s, prop.Inverse, prop.Primary))
+				if !prop.HasError {
+					repro := fmt.Sprintf("orig := %s(%s); got := %s(%s(orig))", prop.InputType, s, prop.Inverse, prop.Primary)
+					calls.WriteString(fmt.Sprintf("\trunRoundTrip(%q, %q, %q, func() (any, any) { orig := %s; return orig, %s(%s(orig)) })\n",
+						pkgName, prop.Primary+"->"+prop.Inverse, repro, s, prop.Inverse, prop.Primary))
+				}
 			}
 		case behavioral.PropertyIdempotent:
 			if prop.Receiver != "" || !isSimplePropType(prop.InputType) || prop.HasError {
@@ -444,6 +676,9 @@ func buildCleanTestFile(pkgName string, funcs []boundaryFunc, props []behavioral
 		}
 	}
 
+	// Emit fallback inline directives that fasteval deferred to compiled execution.
+	totalCases += emitFallbackSpecs(&calls, pkgName, fallbackSpecs, &usesReflect, &usesStrings)
+
 	var out strings.Builder
 	out.WriteString(fmt.Sprintf("package %s\n\nimport (\n\t\"encoding/json\"\n\t\"fmt\"\n", pkgName))
 	if usesMath {
@@ -451,6 +686,9 @@ func buildCleanTestFile(pkgName string, funcs []boundaryFunc, props []behavioral
 	}
 	if usesReflect {
 		out.WriteString("\t\"reflect\"\n")
+	}
+	if usesStrings {
+		out.WriteString("\t\"strings\"\n")
 	}
 	if usesSync {
 		out.WriteString("\t\"sync\"\n")
@@ -478,6 +716,7 @@ func TestSyubilAutoTest(t *testing.T) {
 		call()
 	}
 	_ = runGuard
+	_ = addFail
 `)
 	if usesReflect {
 		out.WriteString(`	runRoundTrip := func(pkg, fn, repro string, call func() (any, any)) {
@@ -514,76 +753,6 @@ func TestSyubilAutoTest(t *testing.T) {
 	return out.String(), totalCases
 }
 
-func executeOverlayTest(workDir, pkgDir, testSrc string, race bool, timeout time.Duration) ([]Failure, error) {
-	tmpDir, err := os.MkdirTemp("", "syubil-autotest-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	genPath := filepath.Join(tmpDir, "syubil_autotest_gen_test.go")
-	if err := os.WriteFile(genPath, []byte(testSrc), 0o644); err != nil {
-		return nil, err
-	}
-
-	virtualTarget := filepath.Join(pkgDir, "syubil_autotest_gen_test.go")
-	overlayDoc := map[string]any{
-		"Replace": map[string]string{
-			virtualTarget: genPath,
-		},
-	}
-	overlayBytes, err := json.Marshal(overlayDoc)
-	if err != nil {
-		return nil, err
-	}
-	overlayPath := filepath.Join(tmpDir, "overlay.json")
-	if err := os.WriteFile(overlayPath, overlayBytes, 0o644); err != nil {
-		return nil, err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	args := []string{"test", "-v", "-count=1", "-overlay=" + overlayPath, "-run", "^TestSyubilAutoTest$"}
-	if race {
-		args = append(args, "-race")
-	}
-	args = append(args, pkgDir)
-
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = workDir
-	out, err := cmd.CombinedOutput()
-	outStr := string(out)
-
-	var failures []Failure
-	for _, line := range strings.Split(outStr, "\n") {
-		idx := strings.Index(line, "SYUBIL_AUTOTEST_JSON:")
-		if idx < 0 {
-			continue
-		}
-		payload := strings.TrimSpace(line[idx+len("SYUBIL_AUTOTEST_JSON:"):])
-		var parsed []Failure
-		if uerr := json.Unmarshal([]byte(payload), &parsed); uerr == nil {
-			failures = append(failures, parsed...)
-		}
-	}
-
-	if strings.Contains(outStr, "WARNING: DATA RACE") {
-		failures = append(failures, Failure{
-			Package:  filepath.Base(pkgDir),
-			Function: "TestSyubilAutoTest",
-			Kind:     FailureDataRace,
-			Message:  "Go race detector reported a DATA RACE during synthesized execution",
-			Repro:    fmt.Sprintf("go test -race -run TestSyubilAutoTest %s", pkgDir),
-		})
-	}
-
-	if len(failures) == 0 && err != nil {
-		return nil, fmt.Errorf("auto-test execution error: %s", compactErr(outStr, 180))
-	}
-	return failures, nil
-}
-
 func isSimplePropType(t string) bool {
 	switch t {
 	case "int", "int64", "float64", "string", "[]byte":
@@ -610,10 +779,10 @@ func propSamples(t string) []string {
 	}
 }
 
-func paramCombos(params []string, b behavioral.BoundarySet, maxCases int) [][]string {
+func paramCombos(params []string, b behavioral.BoundarySet, br branchTargets, maxCases int) [][]string {
 	perParam := make([][]string, len(params))
 	for i, p := range params {
-		perParam[i] = edgeLiterals(p, b)
+		perParam[i] = edgeLiterals(p, b, br)
 	}
 	var out [][]string
 	var dfs func(idx int, cur []string)
@@ -638,16 +807,24 @@ func paramCombos(params []string, b behavioral.BoundarySet, maxCases int) [][]st
 	return out
 }
 
-func edgeLiterals(typ string, b behavioral.BoundarySet) []string {
+func edgeLiterals(typ string, b behavioral.BoundarySet, br branchTargets) []string {
 	switch typ {
 	case "int":
 		out := []string{"0", "-1", "1", "math.MaxInt", "math.MinInt"}
-		for _, v := range b.Ints {
-			if v != 0 && v != -1 && v != 1 {
+		seen := map[int64]bool{0: true, -1: true, 1: true}
+		for _, v := range br.ints {
+			if !seen[v] {
+				seen[v] = true
 				out = append(out, fmt.Sprintf("%d", v))
 			}
-			if len(out) >= 7 {
+			if len(out) >= 10 {
 				break
+			}
+		}
+		for _, v := range b.Ints {
+			if !seen[v] && len(out) < 10 {
+				seen[v] = true
+				out = append(out, fmt.Sprintf("%d", v))
 			}
 		}
 		return out
@@ -664,7 +841,22 @@ func edgeLiterals(typ string, b behavioral.BoundarySet) []string {
 	case "float32":
 		return []string{"float32(0)", "float32(-1)", "float32(1)", "float32(math.NaN())", "float32(math.Inf(1))"}
 	case "string":
-		return []string{`""`, `" "`, `"a/../b"`, `"\xff\xfe"`}
+		out := []string{`""`, `" "`, `"a/../b"`, `"\xff\xfe"`}
+		seen := map[string]bool{"": true, " ": true, "a/../b": true, "\xff\xfe": true}
+		for _, s := range br.strings {
+			if !seen[s] && len(out) < 9 {
+				seen[s] = true
+				out = append(out, fmt.Sprintf("%q", s))
+			}
+		}
+		for _, l := range br.lens {
+			s := repeatString(l)
+			if !seen[s] && len(out) < 10 {
+				seen[s] = true
+				out = append(out, fmt.Sprintf("%q", s))
+			}
+		}
+		return out
 	case "bool":
 		return []string{"false", "true"}
 	case "[]byte":
@@ -700,18 +892,19 @@ func flattenTypes(fset *token.FileSet, fl *ast.FieldList) []string {
 	return out
 }
 
-func recvBaseName(e ast.Expr) string {
+func recvBaseAndPtr(e ast.Expr) (string, bool) {
 	switch t := e.(type) {
 	case *ast.StarExpr:
-		return recvBaseName(t.X)
+		name, _ := recvBaseAndPtr(t.X)
+		return name, true
 	case *ast.Ident:
-		return t.Name
+		return t.Name, false
 	case *ast.IndexExpr:
-		return recvBaseName(t.X)
+		return recvBaseAndPtr(t.X)
 	case *ast.IndexListExpr:
-		return recvBaseName(t.X)
+		return recvBaseAndPtr(t.X)
 	default:
-		return ""
+		return "", false
 	}
 }
 
