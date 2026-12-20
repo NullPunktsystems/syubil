@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/NullPunktsystems/syubil/pkg/scaffold"
@@ -28,6 +29,9 @@ func runInitV2(args []string) int {
 	dir := "."
 	if fs.NArg() > 0 {
 		dir = fs.Arg(0)
+		if strings.HasSuffix(strings.ToLower(dir), ".toml") {
+			dir = filepath.Dir(dir)
+		}
 	}
 
 	var presets []string

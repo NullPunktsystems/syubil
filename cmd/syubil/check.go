@@ -36,6 +36,19 @@ type checkFlags struct {
 	failOn       string
 	outPath      string
 	typed        bool
+	setOverrides stringSliceFlag
+	groupBy      string
+	maxFindings  int
+	showFixes    bool
+	noColor      bool
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
 }
 
 func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
@@ -59,6 +72,11 @@ func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
 	fs.IntVar(&cf.workers, "workers", 0, "number of parallel workers (0 = auto)")
 	fs.StringVar(&cf.failOn, "fail-on", "", "exit non-zero on severity: error|warning")
 	fs.BoolVar(&cf.typed, "typed", false, "enable tiered go/types semantic resolution (generics, interfaces, aliases)")
+	fs.Var(&cf.setOverrides, "set", "override config key=value (repeatable, e.g. --set fail_on=warning)")
+	fs.StringVar(&cf.groupBy, "group-by", "", "group terminal findings by: file|rule|severity")
+	fs.IntVar(&cf.maxFindings, "max-findings", 0, "limit displayed findings (0 = unlimited)")
+	fs.BoolVar(&cf.showFixes, "show-fixes", false, "display fix suggestions in terminal output")
+	fs.BoolVar(&cf.noColor, "no-color", false, "disable ANSI colors in terminal output")
 	if forBaseline {
 		fs.StringVar(&cf.outPath, "out", ".syubil-baseline.json", "output baseline file path ('-' for stdout)")
 	}
@@ -179,9 +197,26 @@ func runCheck(args []string) int {
 			return 2
 		}
 	default:
-		if err := report.WriteTerminal(os.Stdout, rep, report.TerminalOptions{
+		colorMode := cfg.Report.Color
+		if cf.noColor {
+			colorMode = "never"
+		}
+		groupBy := cfg.Report.GroupBy
+		if cf.groupBy != "" {
+			groupBy = cf.groupBy
+		}
+		maxFindings := cfg.Report.MaxFindings
+		if cf.maxFindings > 0 {
+			maxFindings = cf.maxFindings
+		}
+		showFixes := cf.showFixes
+		if err := report.WriteTerminalWithOptions(os.Stdout, rep, report.FormatOptions{
+			GroupBy:      groupBy,
+			MaxFindings:  maxFindings,
+			ShowFixes:    showFixes,
+			ShowSnippets: cfg.Report.ShowSnippets,
 			ShowProved:   cf.verbose,
-			ShowSnippets: true,
+			Color:        colorMode,
 			BaseDir:      wd,
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "syubil check: %v\n", err)
@@ -310,6 +345,14 @@ func resolveConfig(wd string, cf checkFlags) (*config.Config, error) {
 	}
 	if cf.failOn != "" {
 		cfg.FailOn = strings.ToLower(strings.TrimSpace(cf.failOn))
+	}
+	if err := config.ApplyEnv(cfg); err != nil {
+		return nil, err
+	}
+	if len(cf.setOverrides) > 0 {
+		if err := config.ApplySets(cfg, cf.setOverrides); err != nil {
+			return nil, err
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err

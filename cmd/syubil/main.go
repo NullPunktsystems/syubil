@@ -17,7 +17,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
 
-const version = "0.9.0"
+const version = "0.10.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -56,6 +56,8 @@ func run(args []string) int {
 			return runExplain(args[1:])
 		case "policy":
 			return runPolicy(args[1:])
+		case "config":
+			return runConfig(args[1:])
 		case "bench":
 			return runBench(args[1:])
 		case "compat":
@@ -63,7 +65,7 @@ func run(args []string) int {
 		case "cov":
 			return runCov(args[1:])
 		case "init":
-			return runInit(args[1:])
+			return runInitV2(args[1:])
 		case "baseline":
 			return runBaseline(args[1:])
 		case "lockcheck":

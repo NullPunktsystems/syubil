@@ -122,8 +122,8 @@ func LeakAndRead(parent context.Context, resp *http.Response) ([]byte, error) {
 		if err != nil {
 			t.Fatalf("expected syubil.toml: %v", err)
 		}
-		if !strings.Contains(string(tomlBytes), `profile = "security"`) {
-			t.Fatalf("expected security profile recommendation, got:\n%s", string(tomlBytes))
+		if !strings.Contains(string(tomlBytes), `profile = "security"`) && !strings.Contains(string(tomlBytes), `profile = "microservice"`) {
+			t.Fatalf("expected security or microservice profile recommendation, got:\n%s", string(tomlBytes))
 		}
 
 		hookPath := filepath.Join(dir, ".git", "hooks", "pre-commit")

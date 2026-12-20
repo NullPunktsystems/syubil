@@ -60,6 +60,7 @@ type proverBundle struct {
 	nilfl        nilflow.Options
 	structchk    structcheck.Options
 	life         lifecycle.Options
+	v010         v010Bundle
 	typed        bool
 	typeAnalyzer *typecheck.Analyzer
 }
@@ -122,6 +123,9 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 		if err != nil {
 			return nil, nil, "", err
 		}
+		defer func() {
+			_ = store.Close()
+		}()
 	} else {
 		store, _ = cache.Open("")
 	}
@@ -131,6 +135,7 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 		checkCfgHash += ":typed"
 	}
 	bundle := buildProverBundle(cfg)
+	bundle.v010 = buildV010Bundle(cfg, wd)
 	bundle.typed = cf.typed
 	if cf.typed {
 		bundle.typeAnalyzer = typecheck.NewAnalyzer()
@@ -191,6 +196,8 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 			}
 		}
 	}
+
+	applyV010PostFilters(rep, cfg, wd)
 
 	if cfg.Baseline != "" {
 		basePath := cfg.Baseline
@@ -758,6 +765,10 @@ func runPackageAnalyzers(
 	if len(nonTestAST) > 0 && (fpPkg == nil || fpPkg.SyntaxSet.Has(fastparse.SynClose|fastparse.SynDefer|fastparse.SynCall)) {
 		addFiltered(lifecycle.CheckFiles(fset, importPath, nonTestAST, bundle.life))
 	}
+
+	// 7. v0.10.0 general bug engines (SYUBIL036..SYUBIL040) + custom taint.
+	runV010PackageAnalyzers(fset, importPath, nonTestAST, allAST, fpPkg, bundle.v010, addFiltered)
+
 	if bundle.typed && bundle.typeAnalyzer != nil {
 		if tp := bundle.typeAnalyzer.ResolvePackage(importPath, fset, allAST); tp != nil {
 			addFiltered(tp.CheckTypedFindings())
