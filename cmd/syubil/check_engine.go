@@ -143,16 +143,17 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 	}
 
 	var (
-		pkgCount int
-		outcomes []pkgOutcome
+		pkgCount   int
+		outcomes   []pkgOutcome
+		allWarmHit bool
 	)
 
 	if shared != nil && len(paths) == 1 && (paths[0] == "./..." || paths[0] == "...") {
 		pkgCount = len(shared.Discovered)
-		outcomes = runFastPackages(shared.Discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
+		outcomes, allWarmHit = runFastPackages(shared.Discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
 	} else if discovered, ok := discoverFastPackages(paths, wd, fpOpts); ok {
 		pkgCount = len(discovered)
-		outcomes = runFastPackages(discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
+		outcomes, allWarmHit = runFastPackages(discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
 	} else {
 		ws, err := workspace.Load(paths, workspace.Options{
 			IncludeTests: cfg.IncludeTests,
@@ -166,10 +167,6 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 		outcomes = runWorkspacePackages(ws.Packages, wd, cfg, bundle, store, cfgHash, checkCfgHash, workers)
 	}
 
-	if store.Enabled() {
-		_ = store.Flush()
-	}
-
 	rep := report.New(version)
 	rep.Summary.Packages = pkgCount
 	for _, oc := range outcomes {
@@ -180,33 +177,36 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 	}
 
 	// Automatic syubil.rules.json project-wide policy enforcement (SYUBIL032).
+	// On warm runs where every Go package hit cache and syubil.rules.json is
+	// unchanged, reuse cached policy findings to avoid re-walking the repo.
 	if cfg.RuleEnabled(policy.RulePolicy, "") {
-		if pol, polErr := policy.LoadDir(wd); polErr != nil {
+		polFindings, polErr := checkPolicyCached(wd, store, checkCfgHash, allWarmHit)
+		if polErr != nil {
 			return nil, nil, "", polErr
-		} else if pol != nil {
-			polFindings, polCheckErr := policy.CheckDir(wd, pol)
-			if polCheckErr != nil {
-				return nil, nil, "", polCheckErr
-			}
-			for _, f := range polFindings {
-				rel := relToWD(f.File, wd)
-				if !cfg.IsExcluded(rel) && cfg.RuleEnabled(f.RuleID, rel) {
-					rep.Add(f)
-				}
+		}
+		for _, f := range polFindings {
+			rel := fastRelToWD(f.File, wd)
+			if !cfg.IsExcluded(rel) && cfg.RuleEnabled(f.RuleID, rel) {
+				rep.Add(f)
 			}
 		}
 	}
-
-	rep.Summary.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-	rep.Normalize()
 
 	if cfg.Baseline != "" {
-		base, err := report.LoadBaseline(cfg.Baseline)
-		if err != nil {
+		basePath := cfg.Baseline
+		if !filepath.IsAbs(basePath) {
+			basePath = filepath.Join(wd, basePath)
+		}
+		if err := applyBaselineCached(rep, basePath, wd, store, checkCfgHash, allWarmHit); err != nil {
 			return nil, nil, "", err
 		}
-		rep.FilterBaseline(base, wd)
+	} else {
+		rep.Normalize()
 	}
+	if store.Enabled() {
+		_ = store.Flush()
+	}
+	rep.Summary.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return rep, cfg, wd, nil
 }
 
@@ -275,10 +275,10 @@ func runFastPackages(
 	cfgHash, checkCfgHash string,
 	fpOpts fastparse.Options,
 	workers int,
-) []pkgOutcome {
+) ([]pkgOutcome, bool) {
 	outcomes := make([]pkgOutcome, len(discovered))
 	if len(discovered) == 0 {
-		return outcomes
+		return outcomes, true
 	}
 
 	var missedIdx []int
@@ -315,7 +315,7 @@ func runFastPackages(
 	}
 
 	if len(missedPkgs) == 0 {
-		return outcomes
+		return outcomes, true
 	}
 
 	var parsed []*fastparse.ParsedPackage
@@ -405,7 +405,7 @@ func runFastPackages(
 		}()
 	}
 	wg.Wait()
-	return outcomes
+	return outcomes, false
 }
 
 func analyzeFastPackage(
@@ -436,10 +436,15 @@ func analyzeFastPackage(
 
 	var nonTestAST []*ast.File
 	var nonTestPaths []string
-	for i, f := range pkg.Files {
-		if !strings.HasSuffix(pkg.FilePaths[i], "_test.go") {
-			nonTestAST = append(nonTestAST, f)
-			nonTestPaths = append(nonTestPaths, pkg.FilePaths[i])
+	if !cfg.IncludeTests {
+		nonTestAST = pkg.Files
+		nonTestPaths = pkg.FilePaths
+	} else {
+		for i, f := range pkg.Files {
+			if !strings.HasSuffix(pkg.FilePaths[i], "_test.go") {
+				nonTestAST = append(nonTestAST, f)
+				nonTestPaths = append(nonTestPaths, pkg.FilePaths[i])
+			}
 		}
 	}
 
@@ -760,160 +765,4 @@ func runPackageAnalyzers(
 	}
 
 	return findings
-}
-
-func countFunctions(files []*ast.File) int {
-	n := 0
-	for _, f := range files {
-		for _, d := range f.Decls {
-			if fn, ok := d.(*ast.FuncDecl); ok && fn.Body != nil {
-				n++
-			}
-		}
-	}
-	return n
-}
-
-func reportFindingsToCached(in []report.Finding) []cache.CachedFinding {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]cache.CachedFinding, len(in))
-	for i, f := range in {
-		out[i] = cache.CachedFinding{
-			RuleID:   f.RuleID,
-			Kind:     f.Kind,
-			Status:   string(f.Status),
-			Severity: string(f.Severity),
-			Package:  f.Package,
-			Function: f.Function,
-			File:     f.File,
-			Line:     int32(f.Line),
-			Col:      int32(f.Col),
-			Message:  f.Message,
-			Witness:  f.Counterexample["witness"],
-		}
-	}
-	return out
-}
-
-func cachedFindingsToReport(in []cache.CachedFinding) []report.Finding {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]report.Finding, len(in))
-	for i, c := range in {
-		var ce map[string]string
-		if c.Witness != "" {
-			ce = map[string]string{"witness": c.Witness}
-		}
-		out[i] = report.Finding{
-			RuleID:         c.RuleID,
-			Kind:           c.Kind,
-			Status:         report.Status(c.Status),
-			Severity:       report.Severity(c.Severity),
-			Package:        c.Package,
-			Function:       c.Function,
-			File:           c.File,
-			Line:           int(c.Line),
-			Col:            int(c.Col),
-			Message:        c.Message,
-			Counterexample: ce,
-		}
-	}
-	return out
-}
-
-func safetyOptionsFromConfig(cfg *config.Config) safety.Options {
-	en, dis := ruleMapFor(cfg, safety.AllRuleIDs())
-	return safety.Options{Enabled: en, Disabled: dis}
-}
-
-func securityOptionsFromConfig(cfg *config.Config) security.Options {
-	en, dis := ruleMapFor(cfg, security.AllRuleIDs())
-	return security.Options{Enabled: en, Disabled: dis}
-}
-
-func concurrencyOptionsFromConfig(cfg *config.Config) concurrency.Options {
-	en, dis := ruleMapFor(cfg, concurrency.AllRuleIDs())
-	return concurrency.Options{Enabled: en, Disabled: dis}
-}
-
-func complexityOptionsFromConfig(cfg *config.Config) complexity.Options {
-	en, dis := ruleMapFor(cfg, complexity.AllRuleIDs())
-	return complexity.Options{Enabled: en, Disabled: dis}
-}
-
-func hygieneOptionsFromConfig(cfg *config.Config) hygiene.Options {
-	en, dis := ruleMapFor(cfg, hygiene.AllRuleIDs())
-	return hygiene.Options{Enabled: en, Disabled: dis}
-}
-
-func cryptoOptionsFromConfig(cfg *config.Config) cryptocheck.Options {
-	en, dis := ruleMapFor(cfg, cryptocheck.AllRuleIDs())
-	return cryptocheck.Options{Enabled: en, Disabled: dis}
-}
-
-func deadcodeOptionsFromConfig(cfg *config.Config) deadcode.Options {
-	opts := deadcode.DefaultOptions()
-	opts.Enabled, opts.Disabled = ruleMapFor(cfg, deadcode.AllRuleIDs())
-	return opts
-}
-
-func racecheckOptionsFromConfig(cfg *config.Config) racecheck.Options {
-	en, dis := ruleMapFor(cfg, racecheck.AllRuleIDs())
-	return racecheck.Options{Enabled: en, Disabled: dis}
-}
-
-func alloccheckOptionsFromConfig(cfg *config.Config) alloccheck.Options {
-	en, dis := ruleMapFor(cfg, alloccheck.AllRuleIDs())
-	return alloccheck.Options{Enabled: en, Disabled: dis}
-}
-
-func sqlOptionsFromConfig(cfg *config.Config) sqlcheck.Options {
-	en, dis := ruleMapFor(cfg, sqlcheck.AllRuleIDs())
-	return sqlcheck.Options{Enabled: en, Disabled: dis}
-}
-
-func netOptionsFromConfig(cfg *config.Config) netcheck.Options {
-	en, dis := ruleMapFor(cfg, netcheck.AllRuleIDs())
-	return netcheck.Options{Enabled: en, Disabled: dis}
-}
-
-func cgocheckOptionsFromConfig(cfg *config.Config) cgocheck.Options {
-	en, dis := ruleMapFor(cfg, cgocheck.AllRuleIDs())
-	return cgocheck.Options{Enabled: en, Disabled: dis}
-}
-
-func errcheckOptionsFromConfig(cfg *config.Config) errcheck.Options {
-	en, dis := ruleMapFor(cfg, errcheck.AllRuleIDs())
-	return errcheck.Options{Enabled: en, Disabled: dis, AllowReadOnlyClose: true}
-}
-
-func nilflowOptionsFromConfig(cfg *config.Config) nilflow.Options {
-	en, dis := ruleMapFor(cfg, nilflow.AllRuleIDs())
-	return nilflow.Options{Enabled: en, Disabled: dis}
-}
-
-func structcheckOptionsFromConfig(cfg *config.Config) structcheck.Options {
-	en, dis := ruleMapFor(cfg, structcheck.AllRuleIDs())
-	return structcheck.Options{Enabled: en, Disabled: dis}
-}
-
-func lifecycleOptionsFromConfig(cfg *config.Config) lifecycle.Options {
-	en, dis := ruleMapFor(cfg, lifecycle.AllRuleIDs())
-	return lifecycle.Options{Enabled: en, Disabled: dis}
-}
-
-func ruleMapFor(cfg *config.Config, ids []string) (map[string]bool, map[string]bool) {
-	enabled := make(map[string]bool, len(ids))
-	disabled := make(map[string]bool)
-	for _, id := range ids {
-		if cfg.RuleEnabled(id, "") {
-			enabled[id] = true
-		} else {
-			disabled[id] = true
-		}
-	}
-	return enabled, disabled
 }

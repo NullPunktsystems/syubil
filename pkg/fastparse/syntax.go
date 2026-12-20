@@ -97,6 +97,136 @@ type FileFacts struct {
 	SyubilComments []string
 }
 
+// ExtractSyntaxFlags computes only the 64-bit SyntaxFlags bitmask for file
+// without allocating FileFacts slices (Funcs, Calls, Types, Consts).
+func ExtractSyntaxFlags(file *ast.File) SyntaxFlags {
+	if file == nil {
+		return 0
+	}
+	var syn SyntaxFlags
+	for _, cg := range file.Comments {
+		if cg == nil {
+			continue
+		}
+		for _, c := range cg.List {
+			txt := c.Text
+			if strings.HasPrefix(txt, "//syubil:") || strings.HasPrefix(txt, "//prove:") || strings.HasPrefix(txt, "//@") {
+				syn |= SynSyubilSpec
+				break
+			}
+		}
+		if syn&SynSyubilSpec != 0 {
+			break
+		}
+	}
+	for _, decl := range file.Decls {
+		if fd, ok := decl.(*ast.FuncDecl); ok && returnsError(fd.Type.Results) {
+			syn |= SynReturnErr
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			syn |= SynLoop
+		case *ast.DeferStmt:
+			syn |= SynDefer
+		case *ast.GoStmt:
+			syn |= SynGoStmt
+		case *ast.SelectStmt:
+			syn |= SynSelect
+		case *ast.ChanType, *ast.SendStmt:
+			syn |= SynChan
+		case *ast.MapType:
+			syn |= SynMap
+		case *ast.IndexExpr, *ast.IndexListExpr, *ast.SliceExpr:
+			syn |= SynSliceIndex
+		case *ast.TypeAssertExpr:
+			syn |= SynTypeAssert
+		case *ast.TypeSwitchStmt:
+			syn |= SynTypeAssert | SynSwitch
+		case *ast.SwitchStmt:
+			syn |= SynSwitch
+		case *ast.IfStmt:
+			syn |= SynIf
+		case *ast.FuncLit:
+			syn |= SynClosure
+			if returnsError(x.Type.Results) {
+				syn |= SynReturnErr
+			}
+		case *ast.CompositeLit:
+			syn |= SynStructLit
+		case *ast.StarExpr:
+			syn |= SynPtr
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				syn |= SynPtr
+			} else if x.Op == token.ARROW {
+				syn |= SynChan
+			}
+		case *ast.BasicLit:
+			if x.Kind == token.FLOAT {
+				syn |= SynFloat
+			}
+		case *ast.Ident:
+			switch x.Name {
+			case "float32", "float64":
+				syn |= SynFloat
+			case "iota":
+				syn |= SynIota
+			}
+		case *ast.BinaryExpr:
+			switch x.Op {
+			case token.QUO, token.REM:
+				syn |= SynDiv
+			case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+				syn |= SynCompare
+			}
+		case *ast.AssignStmt:
+			if x.Tok == token.QUO_ASSIGN || x.Tok == token.REM_ASSIGN {
+				syn |= SynDiv
+			}
+		case *ast.StructType:
+			syn |= SynStructDecl
+			if x.Fields != nil {
+				for _, fld := range x.Fields.List {
+					if fld.Tag != nil {
+						v := fld.Tag.Value
+						if strings.Contains(v, "json:") || strings.Contains(v, "yaml:") {
+							syn |= SynJSONTag
+						}
+					}
+				}
+			}
+		case *ast.SelectorExpr:
+			if x.Sel != nil {
+				switch x.Sel.Name {
+				case "Lock", "RLock", "Unlock", "RUnlock":
+					syn |= SynLock
+				case "Close", "Release", "Stop", "Cancel", "Shutdown", "Free":
+					syn |= SynClose
+				}
+			}
+		case *ast.CallExpr:
+			syn |= SynCall
+			if fn, ok := x.Fun.(*ast.Ident); ok {
+				switch fn.Name {
+				case "copy":
+					syn |= SynCopy
+				case "append":
+					syn |= SynAppend
+				case "recover":
+					syn |= SynRecover
+				}
+			}
+		}
+		return true
+	})
+	return syn
+}
+
 // ExtractSyntaxAndFacts performs a single AST pass over file to compute its
 // SyntaxFlags bitmask and pre-indexed FileFacts.
 func ExtractSyntaxAndFacts(file *ast.File, filePath string) (SyntaxFlags, FileFacts) {

@@ -19,6 +19,7 @@ import (
 // Options controls workspace discovery and parallel AST parsing.
 type Options struct {
 	IncludeTests bool
+	IncludeFacts bool // when true, populate ParsedPackage.FileFacts (Funcs, Calls, Types, Consts)
 	ExcludeGlobs []string
 	Workers      int
 	BuildTags    []string
@@ -442,15 +443,18 @@ func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackag
 					continue
 				}
 
-				// Evaluate Go build tags using the already-read bytes (zero extra I/O).
-				bctx := baseCtx
-				bctx.OpenFile = func(_ string) (io.ReadCloser, error) {
-					return io.NopCloser(bytes.NewReader(src)), nil
-				}
-				match, err := bctx.MatchFile(jb.dir, jb.relName)
-				if err != nil || !match {
-					pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{skipped: true}
-					continue
+				// Fast-path: skip expensive go/build.MatchFile when filename has no
+				// platform suffix and source header has no //go:build or // +build tag.
+				if needsBuildMatch(jb.relName, src) {
+					bctx := baseCtx
+					bctx.OpenFile = func(_ string) (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(src)), nil
+					}
+					match, err := bctx.MatchFile(jb.dir, jb.relName)
+					if err != nil || !match {
+						pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{skipped: true}
+						continue
+					}
 				}
 
 				parsed, parseErr := parser.ParseFile(pkgs[jb.pkgIdx].Fset, fullPath, src, parser.ParseComments)
@@ -465,7 +469,26 @@ func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackag
 				}
 
 				fl := ComputeFlags(parsed, src)
-				syn, facts := ExtractSyntaxAndFacts(parsed, fullPath)
+				var syn SyntaxFlags
+				var facts FileFacts
+				if opts.IncludeFacts {
+					syn, facts = ExtractSyntaxAndFacts(parsed, fullPath)
+				} else {
+					syn = ExtractSyntaxFlags(parsed)
+					if len(parsed.Imports) > 0 {
+						facts.Imports = make([]string, 0, len(parsed.Imports))
+						for _, imp := range parsed.Imports {
+							if imp == nil || imp.Path == nil {
+								continue
+							}
+							raw := imp.Path.Value
+							if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '`') {
+								raw = raw[1 : len(raw)-1]
+							}
+							facts.Imports = append(facts.Imports, raw)
+						}
+					}
+				}
 				pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{
 					astFile:  parsed,
 					fullPath: fullPath,
@@ -537,6 +560,28 @@ func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackag
 		return result[i].Dir < result[j].Dir
 	})
 	return result
+}
+
+var (
+	tokGoBuild   = []byte("//go:build")
+	tokPlusBuild = []byte("// +build")
+)
+
+// needsBuildMatch reports whether a .go file might be excluded by Go build
+// constraints (either via filename _GOOS/_GOARCH suffix or //go:build header).
+func needsBuildMatch(name string, src []byte) bool {
+	// Any filename with '_' (other than *_test.go) might carry a GOOS/GOARCH suffix.
+	stem := strings.TrimSuffix(name, ".go")
+	stem = strings.TrimSuffix(stem, "_test")
+	if strings.IndexByte(stem, '_') >= 0 {
+		return true
+	}
+	// Build constraints must appear before the package clause (check first 1 KiB).
+	head := src
+	if len(head) > 1024 {
+		head = head[:1024]
+	}
+	return bytes.Contains(head, tokGoBuild) || bytes.Contains(head, tokPlusBuild)
 }
 
 func makeBuildContext(opts Options) build.Context {
