@@ -292,3 +292,60 @@ func f(x int) bool { return x == x }
 		})
 	}
 }
+
+func TestAdversarialEdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "empty file with build tag",
+			src:  "//go:build darwin\n\npackage empty\n",
+		},
+		{
+			name: "float alpha range check is not integer tautology",
+			src: `package edge
+func validAlpha(alpha float64) bool {
+	return alpha <= 0 || alpha >= 1
+}
+`,
+		},
+		{
+			name: "struct with json tag and embedded sync.Mutex has zero dead-field FPs",
+			src: `package edge
+import "sync"
+type cfg struct {
+	mu   sync.Mutex
+	Name string ` + "`json:\"name\"`" + `
+}
+func run() {
+	c := &cfg{}
+	c.mu.Lock()
+	_ = c.Name
+	c.mu.Unlock()
+}
+`,
+		},
+		{
+			name: "generic func with hex XOR and valid shift",
+			src: `package edge
+func mask[T ~uint64](v T) T {
+	return (v ^ 0x10) << 4
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fnds, err := CheckSources("edge", map[string]string{"edge.go": tc.src}, Options{})
+			if err != nil {
+				t.Fatalf("CheckSources: %v", err)
+			}
+			if len(fnds) != 0 {
+				t.Errorf("expected 0 findings on clean edge case, got %+v", fnds)
+			}
+		})
+	}
+}

@@ -340,3 +340,58 @@ var badRe = regexp.MustCompile("[unclosed")
 		})
 	}
 }
+
+func TestAdversarialEdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "empty file with build tag",
+			src:  "//go:build unix\n\npackage empty\n",
+		},
+		{
+			name: "case-paired cutset in TrimRight allowed",
+			src: `package edge
+import "strings"
+func stripUnits(s string) string {
+	return strings.TrimRight(s, "VvAaHhZz \t")
+}
+`,
+		},
+		{
+			name: "time.Sleep(0) allowed",
+			src: `package edge
+import "time"
+func yieldNow() { time.Sleep(0) }
+`,
+		},
+		{
+			name: "generic closure with defer recover is clean",
+			src: `package edge
+func safeCall[T any](fn func() T) (res T) {
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			res = zero
+		}
+	}()
+	return fn()
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fnds, err := CheckSources("edge", map[string]string{"edge.go": tc.src}, Options{})
+			if err != nil {
+				t.Fatalf("CheckSources: %v", err)
+			}
+			if len(fnds) != 0 {
+				t.Errorf("expected 0 findings on clean edge case, got %+v", fnds)
+			}
+		})
+	}
+}

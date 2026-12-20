@@ -285,3 +285,58 @@ func ratio(a, b int) float64 { return float64(a / b) }
 		})
 	}
 }
+
+func TestAdversarialEdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "empty file with build tag",
+			src:  "//go:build windows\n\npackage empty\n",
+		},
+		{
+			name: "embedded RWMutex RLock paired with RUnlock",
+			src: `package edge
+import "sync"
+type Store[T any] struct {
+	sync.RWMutex
+	v T
+}
+func (s *Store[T]) Load() T {
+	s.RLock()
+	defer s.RUnlock()
+	return s.v
+}
+`,
+		},
+		{
+			name: "closure with own lock does not trip outer lock tracker",
+			src: `package edge
+import "sync"
+func run(muA, muB *sync.Mutex) {
+	muA.Lock()
+	defer muA.Unlock()
+	fn := func() {
+		muB.Lock()
+		muB.Unlock()
+	}
+	fn()
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fnds, err := CheckSources("edge", map[string]string{"edge.go": tc.src}, Options{})
+			if err != nil {
+				t.Fatalf("CheckSources: %v", err)
+			}
+			if len(fnds) != 0 {
+				t.Errorf("expected 0 findings on clean edge case, got %+v", fnds)
+			}
+		})
+	}
+}
