@@ -167,6 +167,9 @@ func handleAssign(s *ast.AssignStmt, env map[string]*trackedRes, errToRes map[st
 	// Check RHS for use-after-close and escape (storing a resource into a struct/slice/map).
 	for _, rhs := range s.Rhs {
 		checkExprUseAfterClose(rhs, env, proto, emit)
+		// Any tracked handle placed inside a composite literal (e.g. &Server{store: store})
+		// transfers ownership to that composite object.
+		markCompositeLitEscapes(rhs, env)
 	}
 	// If LHS is a struct field or index expression (e.g., s.conn = conn), mark RHS as escaped.
 	for i, lhs := range s.Lhs {
@@ -378,6 +381,11 @@ func matchAcquireCall(ce *ast.CallExpr, proto *protocolCatalog) (map[string]bool
 		}
 	}
 	if rels, ok := proto.pairedMethods[fnName]; ok {
+		// Skip cipher.AEAD.Open(dst, nonce, ciphertext, additionalData) which decrypts bytes
+		// rather than opening a closeable resource handle.
+		if fnName == "Open" && len(ce.Args) >= 4 {
+			return nil, ""
+		}
 		return rels, fullName + "()"
 	}
 	return nil, ""
@@ -540,6 +548,24 @@ func sortedSetKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func markCompositeLitEscapes(expr ast.Expr, env map[string]*trackedRes) {
+	if expr == nil || len(env) == 0 {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if cl, ok := n.(*ast.CompositeLit); ok {
+			for _, elt := range cl.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					markEscapedInExpr(kv.Value, env)
+				} else {
+					markEscapedInExpr(elt, env)
+				}
+			}
+		}
+		return true
+	})
 }
 
 func isTerminatingCallExpr(expr ast.Expr) bool {

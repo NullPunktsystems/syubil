@@ -23,6 +23,7 @@ type checkFlags struct {
 	cacheDir     string
 	noCache      bool
 	baselinePath string
+	noBaseline   bool
 	jsonOut      bool
 	sarifOut     bool
 	htmlOut      bool
@@ -246,6 +247,7 @@ func runBaseline(args []string) int {
 	}
 	// Baseline generation ignores any existing baseline filter so it captures current state.
 	cf.baselinePath = ""
+	cf.noBaseline = true
 
 	rep, _, wd, err := executeCheck(fs.Args(), cf)
 	if err != nil {
@@ -334,7 +336,9 @@ func resolveConfig(wd string, cf checkFlags) (*config.Config, error) {
 	if cf.noCache {
 		cfg.NoCache = true
 	}
-	if cf.baselinePath != "" {
+	if cf.noBaseline {
+		cfg.Baseline = ""
+	} else if cf.baselinePath != "" {
 		cfg.Baseline = cf.baselinePath
 	}
 	if cf.includeTests {

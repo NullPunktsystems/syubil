@@ -17,7 +17,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
 
-const version = "0.10.1"
+const version = "0.10.2"
 
 func main() {
 	os.Exit(run(os.Args[1:]))

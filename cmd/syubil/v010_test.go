@@ -54,8 +54,8 @@ func captureRun(t *testing.T, args []string) (int, string, string) {
 
 func TestV010VersionAndExplain40Rules(t *testing.T) {
 	code, out, _ := captureRun(t, []string{"--version"})
-	if code != 0 || !strings.Contains(out, "0.10.1") {
-		t.Fatalf("--version: code=%d out=%q, want 0 and 0.10.1", code, out)
+	if code != 0 || !strings.Contains(out, "0.10.2") {
+		t.Fatalf("--version: code=%d out=%q, want 0 and 0.10.2", code, out)
 	}
 
 	code, out, stderr := captureRun(t, []string{"explain", "--list", "--json"})

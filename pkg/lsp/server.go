@@ -20,7 +20,7 @@ import (
 )
 
 // ServerVersion is reported in LSP initialize ServerInfo.
-const ServerVersion = "0.10.1"
+const ServerVersion = "0.10.2"
 
 type funcHoverInfo struct {
 	name      string
