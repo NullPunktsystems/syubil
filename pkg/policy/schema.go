@@ -7,9 +7,9 @@ package policy
 func JSONSchema() []byte {
 	return []byte(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/NullPunktsystems/syubil/schemas/syubil.rules.v2.schema.json",
+  "$id": "https://github.com/NullPunktsystems/syubil/schemas/syubil.rules.v3.schema.json",
   "title": "Syubil Policy Rules (syubil.rules.json)",
-  "description": "Declarative project-wide hard-rules policy for Syubil (SYUBIL032), supporting v1 and v2.",
+  "description": "Declarative project-wide hard-rules policy for Syubil (SYUBIL032), supporting v1, v2, and v3.",
   "type": "object",
   "required": ["version"],
   "additionalProperties": false,
@@ -20,12 +20,12 @@ func JSONSchema() []byte {
     },
     "version": {
       "type": "string",
-      "enum": ["1", "2"],
-      "description": "Policy schema version. Use \"2\" for extends, presets, and v2 rule families."
+      "enum": ["1", "2", "3"],
+      "description": "Policy schema version. Use \"3\" for custom_typestates, custom_taint, must_follow, forbid_ast_patterns, and v3 presets."
     },
     "extends": {
       "type": "array",
-      "description": "Relative policy file paths or built-in presets (preset:go-strict, preset:zero-cgo, preset:security-hardened, preset:facade-boundary).",
+      "description": "Relative policy file paths or built-in presets (preset:go-strict, preset:zero-cgo, preset:security-hardened, preset:facade-boundary, preset:nullpunkt, preset:web-api, preset:systems-cgo, preset:zero-boilerplate).",
       "items": {
         "type": "string",
         "minLength": 1
@@ -81,6 +81,22 @@ func JSONSchema() []byte {
     },
     "layer_dag": {
       "$ref": "#/$defs/layerDAG"
+    },
+    "custom_typestates": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/customTypestateRule" }
+    },
+    "custom_taint": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/customTaintRule" }
+    },
+    "must_follow": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/mustFollowRule" }
+    },
+    "forbid_ast_patterns": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/forbidASTPatternRule" }
     }
   },
   "$defs": {
@@ -324,6 +340,78 @@ func JSONSchema() []byte {
       "properties": {
         "layers": { "$ref": "#/$defs/globList" },
         "forbid_cycles": { "type": "boolean" },
+        "message": { "type": "string" },
+        "severity": { "$ref": "#/$defs/severity" },
+        "autofix_hint": { "type": "string" },
+        "rationale": { "type": "string" }
+      }
+    },
+    "customTypestateRule": {
+      "type": "object",
+      "required": ["id", "acquire", "release"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "scope_globs": { "$ref": "#/$defs/globList" },
+        "except_globs": { "$ref": "#/$defs/globList" },
+        "type": { "type": "string" },
+        "acquire": { "type": "string", "minLength": 1 },
+        "release": { "type": "string", "minLength": 1 },
+        "use": { "$ref": "#/$defs/globList" },
+        "message": { "type": "string" },
+        "severity": { "$ref": "#/$defs/severity" },
+        "autofix_hint": { "type": "string" },
+        "rationale": { "type": "string" }
+      }
+    },
+    "customTaintRule": {
+      "type": "object",
+      "required": ["id", "sources", "sinks"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "scope_globs": { "$ref": "#/$defs/globList" },
+        "except_globs": { "$ref": "#/$defs/globList" },
+        "sources": { "$ref": "#/$defs/globList" },
+        "sinks": { "$ref": "#/$defs/globList" },
+        "sanitizers": { "$ref": "#/$defs/globList" },
+        "message": { "type": "string" },
+        "severity": { "$ref": "#/$defs/severity" },
+        "autofix_hint": { "type": "string" },
+        "rationale": { "type": "string" }
+      }
+    },
+    "mustFollowRule": {
+      "type": "object",
+      "required": ["id", "first_func", "then_func"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "scope_globs": { "$ref": "#/$defs/globList" },
+        "except_globs": { "$ref": "#/$defs/globList" },
+        "first_pkg": { "type": "string" },
+        "first_func": { "type": "string", "minLength": 1 },
+        "then_pkg": { "type": "string" },
+        "then_func": { "type": "string", "minLength": 1 },
+        "allow_defer": { "type": "boolean" },
+        "message": { "type": "string" },
+        "severity": { "$ref": "#/$defs/severity" },
+        "autofix_hint": { "type": "string" },
+        "rationale": { "type": "string" }
+      }
+    },
+    "forbidASTPatternRule": {
+      "type": "object",
+      "required": ["id", "pattern"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "scope_globs": { "$ref": "#/$defs/globList" },
+        "except_globs": { "$ref": "#/$defs/globList" },
+        "pattern": {
+          "type": "string",
+          "enum": ["defer_in_loop", "empty_branch", "naked_return", "global_mutable_var", "init_func", "goroutine_no_recover", "interface_any"]
+        },
         "message": { "type": "string" },
         "severity": { "$ref": "#/$defs/severity" },
         "autofix_hint": { "type": "string" },

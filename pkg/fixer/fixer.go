@@ -36,7 +36,7 @@ type Options struct {
 
 func (o Options) ruleEnabled(id string) bool {
 	if len(o.Rules) == 0 {
-		return id == "SYUBIL003" || id == "SYUBIL006" || id == "SYUBIL009"
+		return id == "SYUBIL003" || id == "SYUBIL006" || id == "SYUBIL009" || id == "SYUBIL037" || id == "SYUBIL039"
 	}
 	return o.Rules[id]
 }
@@ -118,6 +118,16 @@ func PlanFile(filename, displayPath string, src []byte, findings []report.Findin
 			}
 		case "SYUBIL009":
 			if ed, ok := planFixSYUBIL009(fset, tf, file, src, f, limitExpr); ok {
+				seenFixKey[key] = true
+				edits = append(edits, ed)
+			}
+		case "SYUBIL037":
+			if ed, ok := planFixSYUBIL037(fset, tf, file, src, f); ok {
+				seenFixKey[key] = true
+				edits = append(edits, ed)
+			}
+		case "SYUBIL039":
+			if ed, ok := planFixSYUBIL039(fset, tf, file, src, f); ok {
 				seenFixKey[key] = true
 				edits = append(edits, ed)
 			}

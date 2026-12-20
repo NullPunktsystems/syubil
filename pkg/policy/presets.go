@@ -236,6 +236,7 @@ func (p *Policy) recordLocalOrigins(label string) {
 	if p.LayerDAG != nil {
 		add("layer_dag")
 	}
+	recordV3Origins(p, add)
 }
 
 func resolveExtends(child *Policy, baseDir, sourceLabel string, visited map[string]bool, depth int) (*Policy, error) {
@@ -365,6 +366,7 @@ func mergePolicyInto(dst, src *Policy) {
 		cp.Layers = append([]string(nil), src.LayerDAG.Layers...)
 		dst.LayerDAG = &cp
 	}
+	mergeV3PolicyInto(dst, src)
 }
 
 func mergeByID[T any](base, overlay []T, getID func(T) string) []T {

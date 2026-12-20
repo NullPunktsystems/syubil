@@ -77,8 +77,10 @@ type ServerInfo struct {
 
 // ServerCapabilities advertises supported LSP features.
 type ServerCapabilities struct {
-	TextDocumentSync *TextDocumentSyncOptions `json:"textDocumentSync,omitempty"`
-	HoverProvider    bool                     `json:"hoverProvider,omitempty"`
+	TextDocumentSync   *TextDocumentSyncOptions `json:"textDocumentSync,omitempty"`
+	HoverProvider      bool                     `json:"hoverProvider,omitempty"`
+	CodeActionProvider bool                     `json:"codeActionProvider,omitempty"`
+	InlayHintProvider  bool                     `json:"inlayHintProvider,omitempty"`
 }
 
 // TextDocumentSyncOptions configures document open/change/save/close sync.

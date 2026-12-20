@@ -17,7 +17,7 @@ import (
 
 func runPolicy(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "Usage:\n  syubil policy validate [--file syubil.rules.json] [--json] [dir]\n  syubil policy check [--file syubil.rules.json] [--json|--sarif] [dir]\n  syubil policy explain [--file syubil.rules.json] [--json] [rule-id]\n  syubil policy schema\n  syubil policy init [--v2] [--preset preset:go-strict,...] [--force] [path]\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n  syubil policy validate [--file syubil.rules.json] [--json] [dir]\n  syubil policy check [--file syubil.rules.json] [--json|--sarif] [dir]\n  syubil policy explain [--file syubil.rules.json] [--json] [rule-id]\n  syubil policy schema\n  syubil policy init [--v2|--v3] [--preset preset:nullpunkt,...] [--force] [path]\n")
 		return 2
 	}
 	switch args[0] {
@@ -94,9 +94,13 @@ func runPolicyValidate(args []string) int {
 			"complexity_limits": len(pol.ComplexityLimits),
 			"struct_tag_rules":  len(pol.StructTagRules),
 			"forbid_directives": len(pol.ForbidDirectives),
-			"file_rules":        len(pol.FileRules),
-			"layer_dag":         hasDAG,
-			"active_rules":      len(pol.ActiveRules()),
+			"file_rules":          len(pol.FileRules),
+			"layer_dag":           hasDAG,
+			"custom_typestates":   len(pol.CustomTypestates),
+			"custom_taint":        len(pol.CustomTaint),
+			"must_follow":         len(pol.MustFollow),
+			"forbid_ast_patterns": len(pol.ForbidASTPatterns),
+			"active_rules":        len(pol.ActiveRules()),
 		})
 		return 0
 	}
@@ -244,7 +248,8 @@ func runPolicyInit(args []string) int {
 	fs := flag.NewFlagSet("syubil policy init", flag.ContinueOnError)
 	force := fs.Bool("force", false, "overwrite existing syubil.rules.json")
 	v2 := fs.Bool("v2", false, "generate syubil.rules.json v2 with presets and v2 rule families")
-	presetFlag := fs.String("preset", "", "comma-separated built-in presets for --v2 (e.g. preset:go-strict,preset:zero-cgo)")
+	v3 := fs.Bool("v3", false, "generate syubil.rules.json v3 with custom_typestates, must_follow, and v3 presets")
+	presetFlag := fs.String("preset", "", "comma-separated built-in presets (e.g. preset:nullpunkt,preset:web-api)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -265,7 +270,19 @@ func runPolicyInit(args []string) int {
 	}
 
 	var data []byte
-	if *v2 || strings.TrimSpace(*presetFlag) != "" {
+	if *v3 {
+		var presets []string
+		for _, p := range strings.Split(*presetFlag, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				if !strings.HasPrefix(p, "preset:") {
+					p = "preset:" + p
+				}
+				presets = append(presets, p)
+			}
+		}
+		data = policy.StarterV3JSON(presets)
+	} else if *v2 || strings.TrimSpace(*presetFlag) != "" {
 		var presets []string
 		for _, p := range strings.Split(*presetFlag, ",") {
 			p = strings.TrimSpace(p)

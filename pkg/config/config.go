@@ -1,6 +1,7 @@
 // Package config implements zero-dependency syubil.toml configuration loading,
-// verification profiles, per-rule overrides, glob exclusions, and deterministic
-// config hashing for incremental caching.
+// verification profiles, inheritance (extends), per-rule parameters and overrides,
+// glob exclusions, env/--set overrides, validation, JSON Schema export, and
+// deterministic config hashing for incremental caching.
 package config
 
 import (
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/NullPunktsystems/syubil/pkg/archcheck"
@@ -21,7 +23,10 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/secretscan"
 )
 
-// AllRuleIDs lists all 34 orthogonal built-in Syubil rule identifiers in canonical order.
+// MaxExtendsDepth bounds recursive syubil.toml extends chains.
+const MaxExtendsDepth = 8
+
+// AllRuleIDs lists all 40 orthogonal built-in Syubil rule identifiers in canonical order.
 var AllRuleIDs = []string{
 	"SYUBIL001", // Division by zero (prover)
 	"SYUBIL002", // Math domain violation: Sqrt, Acos, Asin, Log (prover)
@@ -58,6 +63,11 @@ var AllRuleIDs = []string{
 	"SYUBIL033", // Nil-interface trap, nil-map write, nil context & nil panic prover (nilflow)
 	"SYUBIL034", // Shadowed err, unkeyed external literals & range-mutation prover (structcheck)
 	"SYUBIL035", // Struct lifecycle & state-machine verifier: double-close, use-after-close, Reset drift, uninit map (lifecycle)
+	"SYUBIL036", // Deviant-behavior & statistical consistency miner: locks, errors, nil, guards (deviance)
+	"SYUBIL037", // Logic, symmetry, copy-paste, enum exhaustiveness & dead-field prover (logiccheck)
+	"SYUBIL038", // Universal typestate & resource protocol automaton (typestate)
+	"SYUBIL039", // Subtle Go semantics & niche pitfalls (pitfall)
+	"SYUBIL040", // CFG dataflow anomalies: use-before-nil-check, overwritten err, single-iter loop, truncating int-div, defer-shadowed return (stateflow)
 }
 
 // TestConfig configures `syubil test` execution behavior.
@@ -68,10 +78,122 @@ type TestConfig struct {
 	FailFastStatic bool `json:"fail_fast_static"`
 }
 
-// RuleConfig configures a single rule's enablement and severity.
+// RuleConfig configures a single rule's enablement, severity, scoping, and parameters.
 type RuleConfig struct {
-	Enabled  *bool  `json:"enabled,omitempty"`
-	Severity string `json:"severity,omitempty"` // "error", "warning", "note", "off"
+	Enabled      *bool          `json:"enabled,omitempty"`
+	Severity     string         `json:"severity,omitempty"` // "error", "warning", "note", "off"
+	Params       map[string]any `json:"params,omitempty"`
+	ExcludePaths []string       `json:"exclude_paths,omitempty"`
+	IgnoreFuncs  []string       `json:"ignore_funcs,omitempty"`
+	MaxFindings  int            `json:"max_findings,omitempty"`
+	Tags         []string       `json:"tags,omitempty"`
+}
+
+// ParamInt returns an integer parameter from rc.Params or fallback if absent/incompatible.
+func (rc RuleConfig) ParamInt(key string, fallback int) int {
+	if rc.Params == nil {
+		return fallback
+	}
+	v, ok := rc.Params[key]
+	if !ok {
+		return fallback
+	}
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+// ParamFloat returns a float64 parameter from rc.Params or fallback if absent/incompatible.
+func (rc RuleConfig) ParamFloat(key string, fallback float64) float64 {
+	if rc.Params == nil {
+		return fallback
+	}
+	v, ok := rc.Params[key]
+	if !ok {
+		return fallback
+	}
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case string:
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(n), 64); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+// ParamBool returns a bool parameter from rc.Params or fallback if absent/incompatible.
+func (rc RuleConfig) ParamBool(key string, fallback bool) bool {
+	if rc.Params == nil {
+		return fallback
+	}
+	v, ok := rc.Params[key]
+	if !ok {
+		return fallback
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		if parsed, err := strconv.ParseBool(strings.TrimSpace(b)); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+// ParamString returns a string parameter from rc.Params or fallback if absent/incompatible.
+func (rc RuleConfig) ParamString(key, fallback string) string {
+	if rc.Params == nil {
+		return fallback
+	}
+	v, ok := rc.Params[key]
+	if !ok {
+		return fallback
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fallback
+}
+
+// ParamStringSlice returns a []string parameter from rc.Params or fallback if absent.
+func (rc RuleConfig) ParamStringSlice(key string, fallback []string) []string {
+	if rc.Params == nil {
+		return fallback
+	}
+	v, ok := rc.Params[key]
+	if !ok {
+		return fallback
+	}
+	switch s := v.(type) {
+	case []string:
+		return append([]string(nil), s...)
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return fallback
 }
 
 // Override applies path-scoped exclusions or rule adjustments.
@@ -81,27 +203,44 @@ type Override struct {
 	Rules   map[string]RuleConfig `json:"rules,omitempty"`
 }
 
-// Config is the complete Syubil verification configuration.
+// Config is the complete Syubil verification configuration (v0.9 + v2).
 type Config struct {
-	Profile      string                `json:"profile"`
-	MaxWorkers   int                   `json:"max_workers"`
-	TimeoutMS    int                   `json:"timeout_ms"`
-	CacheDir     string                `json:"cache_dir"`
-	NoCache      bool                  `json:"no_cache"`
-	Baseline        string                `json:"baseline,omitempty"`
-	BaselineRatchet bool                  `json:"baseline_ratchet,omitempty"`
-	FailOn       string                `json:"fail_on"` // "error" or "warning"
-	IncludeTests bool                  `json:"include_tests"`
-	Exclude      []string              `json:"exclude,omitempty"`
-	Rules        map[string]RuleConfig `json:"rules"`
-	Overrides     []Override             `json:"overrides,omitempty"`
-	Test          TestConfig             `json:"test"`
-	Git           gitguard.Config        `json:"git"`
-	LineGuard     lineguard.Config       `json:"lineguard"`
-	Secrets       secretscan.Config      `json:"secrets"`
-	Arch          archcheck.ArchRules    `json:"arch"`
-	BinaryAudit   elfcheck.Config        `json:"binary_audit"`
-	ExternalGates []extgate.ExternalGate `json:"external_gates,omitempty"`
+	Extends         []string               `json:"extends,omitempty"`
+	Profile         string                 `json:"profile"`
+	MaxWorkers      int                    `json:"max_workers"`
+	TimeoutMS       int                    `json:"timeout_ms"`
+	CacheDir        string                 `json:"cache_dir"`
+	NoCache         bool                   `json:"no_cache"`
+	Baseline        string                 `json:"baseline,omitempty"`
+	BaselineRatchet bool                   `json:"baseline_ratchet,omitempty"`
+	FailOn          string                 `json:"fail_on"` // "error" or "warning"
+	IncludeTests    bool                   `json:"include_tests"`
+	Exclude         []string               `json:"exclude,omitempty"`
+	Rules           map[string]RuleConfig  `json:"rules"`
+	Overrides       []Override             `json:"overrides,omitempty"`
+	Test            TestConfig             `json:"test"`
+	Git             gitguard.Config        `json:"git"`
+	LineGuard       lineguard.Config       `json:"lineguard"`
+	Secrets         secretscan.Config      `json:"secrets"`
+	Arch            archcheck.ArchRules    `json:"arch"`
+	BinaryAudit     elfcheck.Config        `json:"binary_audit"`
+	ExternalGates   []extgate.ExternalGate `json:"external_gates,omitempty"`
+
+	// v2 sections (v0.10.0)
+	Autotest  AutotestConfig  `json:"autotest"`
+	Perf      PerfConfig      `json:"perf"`
+	Prover    ProverConfig    `json:"prover"`
+	Deviance  DevianceConfig  `json:"deviance"`
+	Typestate TypestateConfig `json:"typestate"`
+	Taint     TaintConfig     `json:"taint"`
+	Diff      DiffConfig      `json:"diff"`
+	Fuzz      FuzzConfig      `json:"fuzz"`
+	Mutate    MutateConfig    `json:"mutate"`
+	Report    ReportConfig    `json:"report"`
+	Verify    VerifyConfig    `json:"verify"`
+	Suppress  SuppressConfig  `json:"suppress"`
+	Workspace WorkspaceConfig `json:"workspace"`
+	LSP       LSPConfig       `json:"lsp"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -112,109 +251,18 @@ func DefaultConfig() *Config {
 	return cfg
 }
 
-// ForProfile returns a pre-tuned configuration for one of:
-// "strict", "balanced", "fast", "ci", or "security".
-func ForProfile(profile string) (*Config, error) {
-	name := strings.ToLower(strings.TrimSpace(profile))
-	if name == "" {
-		name = "balanced"
-	}
-
-	cfg := &Config{
-		Profile:    name,
-		MaxWorkers: 0, // 0 = runtime.GOMAXPROCS(0)
-		TimeoutMS:  30000,
-		CacheDir:   ".syubil-cache",
-		FailOn:     "error",
-		Exclude: []string{
-			"vendor/**",
-			"testdata/**",
-			"**/*.pb.go",
-			"**/*_gen.go",
-		},
-		Rules: make(map[string]RuleConfig, len(AllRuleIDs)),
-		Test: TestConfig{
-			Race:           true,
-			Repeat:         1,
-			Proptest:       true,
-			FailFastStatic: true,
-		},
-		Git:       gitguard.DefaultConfig(),
-		LineGuard: lineguard.DefaultConfig(),
-		Secrets:   secretscan.DefaultConfig(),
-		Arch:      archcheck.DefaultOptions().Rules,
-	}
-
-	switch name {
-	case "balanced":
-		for _, id := range AllRuleIDs {
-			sev := "warning"
-			switch id {
-			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005",
-				"SYUBIL007", "SYUBIL009",
-				"SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL016",
-				"SYUBIL018", "SYUBIL019", "SYUBIL027",
-				"SYUBIL030", "SYUBIL032", "SYUBIL033":
-				sev = "error"
-			}
-			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
-		}
-	case "strict":
-		cfg.FailOn = "warning"
-		cfg.IncludeTests = true
-		cfg.Test.Repeat = 3
-		for _, id := range AllRuleIDs {
-			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
-		}
-	case "fast":
-		cfg.TimeoutMS = 5000
-		cfg.Test.Race = false
-		cfg.Test.Proptest = false
-		for _, id := range AllRuleIDs {
-			enabled := id == "SYUBIL001" || id == "SYUBIL002" || id == "SYUBIL003" || id == "SYUBIL004" || id == "SYUBIL005"
-			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(enabled), Severity: "error"}
-		}
-	case "ci":
-		cfg.FailOn = "error"
-		cfg.IncludeTests = true
-		cfg.TimeoutMS = 60000
-		for _, id := range AllRuleIDs {
-			sev := "error"
-			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL011" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" || id == "SYUBIL021" || id == "SYUBIL022" || id == "SYUBIL023" || id == "SYUBIL026" || id == "SYUBIL031" || id == "SYUBIL034" {
-				sev = "warning"
-			}
-			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
-		}
-	case "security":
-		cfg.FailOn = "error"
-		cfg.IncludeTests = false
-		cfg.TimeoutMS = 30000
-		for _, id := range AllRuleIDs {
-			switch id {
-			case "SYUBIL009", "SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016",
-				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020",
-				"SYUBIL027", "SYUBIL028", "SYUBIL030", "SYUBIL032", "SYUBIL033":
-				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
-			case "SYUBIL008":
-				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(false), Severity: "off"}
-			default:
-				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "warning"}
-			}
-		}
-	default:
-		return nil, fmt.Errorf("unknown syubil profile %q (expected strict, balanced, fast, ci, or security)", profile)
-	}
-
-	return cfg, nil
-}
-
-// LoadFile reads and parses a syubil.toml file.
+// LoadFile reads and parses a syubil.toml file, resolving relative `extends`
+// entries against the file's parent directory.
 func LoadFile(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	}
+	data, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	cfg, err := ParseTOML(data)
+	cfg, err := ParseTOMLWithBaseDir(data, filepath.Dir(absPath))
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
@@ -255,62 +303,6 @@ func Discover(dir string) (*Config, string, error) {
 	return DefaultConfig(), "", nil
 }
 
-// Validate checks that all configuration values are legal.
-func (c *Config) Validate() error {
-	if c == nil {
-		return fmt.Errorf("nil config")
-	}
-	switch strings.ToLower(c.Profile) {
-	case "", "strict", "balanced", "fast", "ci", "security":
-	default:
-		return fmt.Errorf("invalid profile %q", c.Profile)
-	}
-	switch strings.ToLower(c.FailOn) {
-	case "", "error", "warning":
-	default:
-		return fmt.Errorf("invalid fail_on %q (expected error or warning)", c.FailOn)
-	}
-	if c.MaxWorkers < 0 {
-		return fmt.Errorf("max_workers must be >= 0, got %d", c.MaxWorkers)
-	}
-	if c.TimeoutMS < 0 {
-		return fmt.Errorf("timeout_ms must be >= 0, got %d", c.TimeoutMS)
-	}
-	if c.Test.Repeat < 0 {
-		return fmt.Errorf("test.repeat must be >= 0, got %d", c.Test.Repeat)
-	}
-	for id, rc := range c.Rules {
-		if err := validateSeverity(id, rc.Severity); err != nil {
-			return err
-		}
-	}
-	for i, ov := range c.Overrides {
-		for id, rc := range ov.Rules {
-			if err := validateSeverity(fmt.Sprintf("override[%d].%s", i, id), rc.Severity); err != nil {
-				return err
-			}
-		}
-	}
-	if err := c.Git.Validate(); err != nil {
-		return err
-	}
-	for _, g := range c.ExternalGates {
-		if err := extgate.ValidateGate(g); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validateSeverity(label, sev string) error {
-	switch strings.ToLower(sev) {
-	case "", "error", "warning", "note", "off":
-		return nil
-	default:
-		return fmt.Errorf("invalid severity %q for %s (expected error, warning, note, or off)", sev, label)
-	}
-}
-
 // IsExcluded reports whether relPath matches any top-level exclude pattern
 // or an override with exclude = true.
 func (c *Config) IsExcluded(relPath string) bool {
@@ -337,6 +329,7 @@ func (c *Config) RuleEnabled(ruleID, relPath string) bool {
 		return true
 	}
 	id := strings.ToUpper(strings.TrimSpace(ruleID))
+	norm := filepath.ToSlash(filepath.Clean(relPath))
 	enabled := true
 	if rc, ok := c.Rules[id]; ok {
 		if rc.Enabled != nil {
@@ -345,8 +338,10 @@ func (c *Config) RuleEnabled(ruleID, relPath string) bool {
 		if strings.EqualFold(rc.Severity, "off") {
 			enabled = false
 		}
+		if enabled && len(rc.ExcludePaths) > 0 && matchAnyGlob(rc.ExcludePaths, norm) {
+			enabled = false
+		}
 	}
-	norm := filepath.ToSlash(filepath.Clean(relPath))
 	for _, ov := range c.Overrides {
 		if !matchAnyGlob(ov.Paths, norm) {
 			continue
@@ -358,9 +353,52 @@ func (c *Config) RuleEnabled(ruleID, relPath string) bool {
 			if strings.EqualFold(rc.Severity, "off") {
 				enabled = false
 			}
+			if enabled && len(rc.ExcludePaths) > 0 && matchAnyGlob(rc.ExcludePaths, norm) {
+				enabled = false
+			}
 		}
 	}
 	return enabled
+}
+
+// RuleFuncIgnored reports whether funcName is ignored for ruleID.
+func (c *Config) RuleFuncIgnored(ruleID, funcName string) bool {
+	if c == nil || funcName == "" {
+		return false
+	}
+	id := strings.ToUpper(strings.TrimSpace(ruleID))
+	rc, ok := c.Rules[id]
+	if !ok || len(rc.IgnoreFuncs) == 0 {
+		return false
+	}
+	for _, pat := range rc.IgnoreFuncs {
+		if pat == funcName || MatchGlob(pat, funcName) {
+			return true
+		}
+	}
+	return false
+}
+
+// RuleMaxFindings returns the effective MaxFindings cap for ruleID on relPath (0 = unlimited).
+func (c *Config) RuleMaxFindings(ruleID, relPath string) int {
+	if c == nil {
+		return 0
+	}
+	id := strings.ToUpper(strings.TrimSpace(ruleID))
+	limit := 0
+	if rc, ok := c.Rules[id]; ok && rc.MaxFindings > 0 {
+		limit = rc.MaxFindings
+	}
+	norm := filepath.ToSlash(filepath.Clean(relPath))
+	for _, ov := range c.Overrides {
+		if !matchAnyGlob(ov.Paths, norm) {
+			continue
+		}
+		if rc, ok := ov.Rules[id]; ok && rc.MaxFindings > 0 {
+			limit = rc.MaxFindings
+		}
+	}
+	return limit
 }
 
 // RuleSeverity returns the effective severity ("error", "warning", "note", "off")
@@ -390,24 +428,54 @@ func (c *Config) RuleSeverity(ruleID, relPath string) string {
 }
 
 // ConfigHash returns a deterministic SHA-256 hex digest of the effective
-// configuration, used to invalidate incremental proof cache entries.
+// configuration across all v0.9 and v2 sections, used to invalidate
+// incremental proof and auto-test cache entries.
 func (c *Config) ConfigHash() string {
 	if c == nil {
 		return ""
 	}
-	// Normalize slices/maps via canonical JSON encoding (encoding/json sorts map keys).
 	cp := *c
-	cp.Exclude = append([]string(nil), c.Exclude...)
-	sort.Strings(cp.Exclude)
+	cp.Exclude = sortedCopy(c.Exclude)
+	cp.Extends = append([]string(nil), c.Extends...)
+	cp.Deviance.IgnoreSymbols = sortedCopy(c.Deviance.IgnoreSymbols)
+	cp.Taint.Sources = sortedCopy(c.Taint.Sources)
+	cp.Taint.Sinks = sortedCopy(c.Taint.Sinks)
+	cp.Taint.Sanitizers = sortedCopy(c.Taint.Sanitizers)
+	cp.Autotest.ExcludePaths = sortedCopy(c.Autotest.ExcludePaths)
+	cp.Mutate.Operators = sortedCopy(c.Mutate.Operators)
+	cp.Mutate.ExcludePaths = sortedCopy(c.Mutate.ExcludePaths)
+	cp.Suppress.ForbidRules = sortedCopy(c.Suppress.ForbidRules)
+	cp.Workspace.Members = sortedCopy(c.Workspace.Members)
+	if len(c.Rules) > 0 {
+		cp.Rules = make(map[string]RuleConfig, len(c.Rules))
+		for k, v := range c.Rules {
+			rc := v
+			rc.ExcludePaths = sortedCopy(v.ExcludePaths)
+			rc.IgnoreFuncs = sortedCopy(v.IgnoreFuncs)
+			rc.Tags = sortedCopy(v.Tags)
+			cp.Rules[k] = rc
+		}
+	}
 	raw, _ := json.Marshal(cp)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
 
-// Template returns a clean, commented syubil.toml starter configuration.
+func sortedCopy(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	sort.Strings(out)
+	return out
+}
+
+// Template returns a clean, commented syubil.toml v2 starter configuration.
 func Template() string {
-	return `# Syubil (슈빌) configuration file
-# Profiles: strict | balanced | fast | ci | security
+	return `# Syubil (슈빌) configuration file (v2)
+# Profiles: balanced | strict | fast | ci | security | zero-test | aerospace | microservice | library
+# extends = ["preset:balanced"]
 profile = "balanced"
 
 # Fail CI on "error" or "warning"
@@ -435,6 +503,15 @@ repeat = 1
 proptest = true
 fail_fast_static = true
 
+[deviance]
+enabled = true
+min_samples = 3
+min_confidence = 0.80
+
+[typestate]
+enabled = true
+auto_discover = true
+
 [rules]
 SYUBIL001 = { enabled = true, severity = "error" }   # Division by zero
 SYUBIL002 = { enabled = true, severity = "error" }   # Math domain (Sqrt/Acos/Asin/Log)
@@ -445,53 +522,37 @@ SYUBIL006 = { enabled = true, severity = "warning" } # Resource / goroutine leak
 SYUBIL007 = { enabled = true, severity = "error" }   # Unsafe slice / aliasing
 SYUBIL008 = { enabled = true, severity = "warning" } # Flaky wall-clock test assertion
 SYUBIL009 = { enabled = true, severity = "error" }   # Integer overflow / unbounded alloc
-SYUBIL010 = { enabled = true, severity = "warning" } # Panic-prone assertion / nil map
-SYUBIL011 = { enabled = true, severity = "error" }   # Static //syubil:no_alloc violation
+SYUBIL010 = { enabled = true, severity = "warning" } # Unchecked type assertion / writable Close
+SYUBIL011 = { enabled = true, severity = "warning" } # Hot-loop alloc & //syubil:no_alloc
 SYUBIL012 = { enabled = true, severity = "error" }   # Path traversal & Lstat->Open TOCTOU
-SYUBIL013 = { enabled = true, severity = "error" }   # Command / SQL / HTML injection
+SYUBIL013 = { enabled = true, severity = "error" }   # Command & HTML/template injection
 SYUBIL014 = { enabled = true, severity = "error" }   # Weak crypto & timing leaks
-SYUBIL015 = { enabled = true, severity = "warning" } # Network / HTTP DoS traps
+SYUBIL015 = { enabled = true, severity = "warning" } # HTTP/network timeouts & SSRF
 SYUBIL016 = { enabled = true, severity = "error" }   # Hardcoded secrets / private keys
-SYUBIL017 = { enabled = true, severity = "warning" } # Static data-race detector
-SYUBIL018 = { enabled = true, severity = "error" }   # WaitGroup & channel bugs
-SYUBIL019 = { enabled = true, severity = "error" }   # Copy-of-lock & defer Unlock in loop
-SYUBIL020 = { enabled = true, severity = "warning" } # Resource / timer leaks
+SYUBIL017 = { enabled = true, severity = "warning" } # Static AB-BA deadlock cycle
+SYUBIL018 = { enabled = true, severity = "error" }   # Recursive self-deadlock
+SYUBIL019 = { enabled = true, severity = "error" }   # Lock held across blocking I/O
+SYUBIL020 = { enabled = true, severity = "warning" } # Concurrency & timer leaks
 SYUBIL021 = { enabled = true, severity = "warning" } # Accidental O(N^2) & hot-loop traps
 SYUBIL022 = { enabled = true, severity = "warning" } # Go hygiene (%w wrap, dropped ctx, defer in loop)
 SYUBIL023 = { enabled = true, severity = "warning" } # SMT deadcode & unreachable branches
-SYUBIL024 = { enabled = true, severity = "error" }   # Architecture DAG & layer boundaries
-SYUBIL025 = { enabled = true, severity = "error" }   # Static shared-memory data-race prover
-SYUBIL026 = { enabled = true, severity = "warning" } # Hot-loop alloc & //syubil:zero_alloc
-SYUBIL027 = { enabled = true, severity = "error" }   # Crypto & secret hygiene
-SYUBIL028 = { enabled = true, severity = "warning" } # Public API breaking-change diff
-SYUBIL029 = { enabled = true, severity = "error" }   # SQL injection & DB resource safety
-SYUBIL030 = { enabled = true, severity = "error" }   # HTTP/network hardening
-SYUBIL031 = { enabled = true, severity = "error" }   # Supply-chain & module hygiene
-SYUBIL032 = { enabled = true, severity = "warning" } # File line-count limit (lineguard)
-SYUBIL033 = { enabled = true, severity = "error" }   # Polyglot secret & credential scanner
-
-# Example Git guard, lineguard, secrets, binary-audit, and external gate sections:
-# [git]
-# protected_branches = ["main", "master"]
-# require_stamp = true
-#
-# [lineguard]
-# max_lines = 1000
-# extensions = [".go"]
-#
-# [[binary]]
-# name = "cli"
-# pkg = "./cmd/mycli"
-# trimpath = true
-# check_home_path = true
-#
-# [[gate.external]]
-# name = "lint-docs"
-# command = "python3"
-# args = ["scripts/check_docs.py"]
-# path_regex = "\\.md$"
-# modes = ["verify", "full", "release"]
-# timeout_sec = 60
+SYUBIL024 = { enabled = true, severity = "warning" } # Architecture DAG & layer boundaries
+SYUBIL025 = { enabled = true, severity = "warning" } # Static shared-memory data-race prover
+SYUBIL026 = { enabled = true, severity = "warning" } # Public API breaking-change diff
+SYUBIL027 = { enabled = true, severity = "error" }   # SQL injection & DB resource safety
+SYUBIL028 = { enabled = true, severity = "warning" } # Supply-chain & module hygiene
+SYUBIL029 = { enabled = true, severity = "warning" } # File line-count limit (lineguard)
+SYUBIL030 = { enabled = true, severity = "error" }   # CGO/FFI pointer-pinning & C-heap leak
+SYUBIL031 = { enabled = true, severity = "warning" } # Swallowed error & silent failure prover
+SYUBIL032 = { enabled = true, severity = "error" }   # Project-wide hard-rules policy engine
+SYUBIL033 = { enabled = true, severity = "error" }   # Nil-interface trap & nil-map write prover
+SYUBIL034 = { enabled = true, severity = "warning" } # Shadowed err, unkeyed literals & range mutation
+SYUBIL035 = { enabled = true, severity = "warning" } # Struct lifecycle & state-machine verifier
+SYUBIL036 = { enabled = true, severity = "warning" } # Deviant-behavior & statistical consistency miner
+SYUBIL037 = { enabled = true, severity = "warning" } # Logic, symmetry, copy-paste & enum exhaustiveness
+SYUBIL038 = { enabled = true, severity = "error" }   # Universal typestate & resource protocol automaton
+SYUBIL039 = { enabled = true, severity = "error" }   # Subtle Go semantics & niche pitfalls
+SYUBIL040 = { enabled = true, severity = "error" }   # CFG dataflow anomalies (stateflow)
 
 # Example path-scoped override:
 # [[override]]

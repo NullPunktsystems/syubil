@@ -7,31 +7,40 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/NullPunktsystems/syubil/pkg/config"
+	"github.com/NullPunktsystems/syubil/pkg/policy"
 )
 
 type doctorReport struct {
-	Dir               string
-	ModulePath        string
-	GoVersion         string
-	HasGoWork         bool
-	HasGit            bool
-	HasConfig         bool
-	HasPreCommitHook  bool
-	GoFiles           int
-	TestFiles         int
-	Packages          int
-	UsesHTTPOrSQL     bool
-	UsesConcurrency   bool
-	UsesCGo           bool
-	RecommendedProf   string
-	GeneratedTOML     string
-	GeneratedHook     string
+	Dir              string
+	ModulePath       string
+	GoVersion        string
+	HasGoWork        bool
+	HasGit           bool
+	HasConfig        bool
+	HasPolicy        bool
+	HasPreCommitHook bool
+	GoFiles          int
+	TestFiles        int
+	Packages         int
+	UsesHTTPOrSQL    bool
+	UsesConcurrency  bool
+	UsesCGo          bool
+	RecommendedProf  string
+	ConfigErrors     []string
+	PolicyError      string
+	PolicyVersion    string
+	PolicyRules      int
+	GeneratedTOML    string
+	GeneratedHook    string
 }
 
 func runDoctor(args []string) int {
 	fs := flag.NewFlagSet("syubil doctor", flag.ContinueOnError)
 	install := fs.Bool("install", false, "write recommended syubil.toml and .git/hooks/pre-commit")
 	force := fs.Bool("force", false, "overwrite existing syubil.toml or pre-commit hook when --install is set")
+	strict := fs.Bool("strict", false, "exit non-zero if syubil.toml or syubil.rules.json validation fails")
 	dir := fs.String("dir", ".", "repository root directory to inspect")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -63,15 +72,43 @@ func runDoctor(args []string) int {
 		rep.Packages, rep.GoFiles, rep.TestFiles, rep.HasGoWork, rep.UsesCGo)
 	fmt.Printf("  Signals:      http/sql/exec=%v, concurrency=%v\n", rep.UsesHTTPOrSQL, rep.UsesConcurrency)
 	fmt.Printf("  Git Repo:     %v (pre-commit hook present=%v)\n", rep.HasGit, rep.HasPreCommitHook)
-	fmt.Printf("  syubil.toml:  present=%v\n", rep.HasConfig)
+
+	if rep.HasConfig {
+		if len(rep.ConfigErrors) == 0 {
+			fmt.Printf("  syubil.toml:  present=true (VALID v2 strict)\n")
+		} else {
+			fmt.Printf("  syubil.toml:  present=true (INVALID: %d issue(s))\n", len(rep.ConfigErrors))
+			for _, msg := range rep.ConfigErrors {
+				fmt.Printf("    - %s\n", msg)
+			}
+		}
+	} else {
+		fmt.Printf("  syubil.toml:  present=false\n")
+	}
+
+	if rep.HasPolicy {
+		if rep.PolicyError == "" {
+			fmt.Printf("  syubil.rules: present=true (VALID v%s, %d active rules)\n", rep.PolicyVersion, rep.PolicyRules)
+		} else {
+			fmt.Printf("  syubil.rules: present=true (INVALID: %s)\n", rep.PolicyError)
+		}
+	} else {
+		fmt.Printf("  syubil.rules: present=false\n")
+	}
+
 	fmt.Printf("  Recommended:  profile = %q\n", rep.RecommendedProf)
 
 	if !*install {
-		fmt.Println("\n--- Recommended syubil.toml ---")
-		fmt.Print(rep.GeneratedTOML)
-		fmt.Println("\n--- Recommended .git/hooks/pre-commit ---")
-		fmt.Print(rep.GeneratedHook)
-		fmt.Println("\nRun `syubil doctor --install` to write syubil.toml and install the git pre-commit hook.")
+		if !rep.HasConfig {
+			fmt.Println("\n--- Recommended syubil.toml ---")
+			fmt.Print(rep.GeneratedTOML)
+			fmt.Println("\n--- Recommended .git/hooks/pre-commit ---")
+			fmt.Print(rep.GeneratedHook)
+			fmt.Println("\nRun `syubil doctor --install` to write syubil.toml and install the git pre-commit hook.")
+		}
+		if *strict && (len(rep.ConfigErrors) > 0 || rep.PolicyError != "") {
+			return 1
+		}
 		return 0
 	}
 
@@ -127,8 +164,28 @@ func inspectRepo(dir string) (*doctorReport, error) {
 	if info, err := os.Stat(filepath.Join(dir, ".git")); err == nil && info.IsDir() {
 		rep.HasGit = true
 	}
-	if _, err := os.Stat(filepath.Join(dir, "syubil.toml")); err == nil {
+	cfgPath := filepath.Join(dir, "syubil.toml")
+	if _, err := os.Stat(cfgPath); err == nil {
 		rep.HasConfig = true
+		cfg, err := config.LoadFile(cfgPath)
+		if err != nil {
+			rep.ConfigErrors = append(rep.ConfigErrors, err.Error())
+		} else {
+			for _, iss := range cfg.ValidateStrict() {
+				rep.ConfigErrors = append(rep.ConfigErrors, iss.String())
+			}
+		}
+	}
+	polPath := filepath.Join(dir, policy.DefaultFilename)
+	if _, err := os.Stat(polPath); err == nil {
+		rep.HasPolicy = true
+		pol, err := policy.LoadFile(polPath)
+		if err != nil {
+			rep.PolicyError = err.Error()
+		} else {
+			rep.PolicyVersion = pol.Version
+			rep.PolicyRules = len(pol.ActiveRules())
+		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git", "hooks", "pre-commit")); err == nil {
 		rep.HasPreCommitHook = true
@@ -155,7 +212,6 @@ func inspectRepo(dir string) (*doctorReport, error) {
 			rep.TestFiles++
 			return nil
 		}
-		// Lightweight content probe (first 8 KiB) for profile recommendation.
 		if data, err := os.ReadFile(p); err == nil {
 			sample := string(data)
 			if len(sample) > 8192 {
@@ -180,6 +236,8 @@ func inspectRepo(dir string) (*doctorReport, error) {
 
 	rep.RecommendedProf = "balanced"
 	if rep.UsesHTTPOrSQL {
+		rep.RecommendedProf = "microservice"
+	} else if rep.UsesCGo {
 		rep.RecommendedProf = "security"
 	}
 
