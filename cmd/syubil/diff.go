@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/NullPunktsystems/syubil/pkg/behavioral"
 	"github.com/NullPunktsystems/syubil/pkg/diff"
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
@@ -15,6 +18,8 @@ func runDiff(args []string) int {
 	var cf checkFlags
 	bindCheckFlags(fs, &cf, false)
 	baseRef := fs.String("base", "origin/main", "git base ref to diff against (e.g. origin/main, HEAD~1)")
+	equivMode := fs.Bool("equiv", false, "run differential behavioral equivalence check on changed pure functions")
+	equivTimeout := fs.Duration("equiv-timeout", 15*time.Second, "per-package timeout for --equiv execution")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -26,6 +31,46 @@ func runDiff(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "syubil diff: %v\n", err)
 		return 2
+	}
+
+	if *equivMode {
+		eqRep, err := behavioral.CheckDiffEquiv(behavioral.DiffEquivOptions{
+			RepoDir: wd,
+			BaseRef: *baseRef,
+			Timeout: *equivTimeout,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "syubil diff --equiv: %v\n", err)
+			return 2
+		}
+		if cf.jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(eqRep)
+		} else {
+			for _, r := range eqRep.Results {
+				switch r.Status {
+				case behavioral.EquivEquivalent:
+					fmt.Printf("EQUIV   %s.%s (%d boundary cases matched)\n", r.Package, r.Function, r.CasesTested)
+				case behavioral.EquivDivergent:
+					fmt.Printf("DIVERGE %s.%s input=(%s)\n  base: %s\n  head: %s\n", r.Package, r.Function, r.Input, r.BaseOutput, r.HeadOutput)
+				default:
+					if cf.verbose {
+						fmt.Printf("SKIP    %s.%s (%s)\n", r.Package, r.Function, r.Reason)
+					}
+				}
+			}
+			verdict := "PASS"
+			if eqRep.Divergent > 0 {
+				verdict = "FAIL"
+			}
+			fmt.Printf("\nEquiv Verdict: %s (base=%s, equivalent=%d, divergent=%d, skipped=%d, %.2f ms)\n",
+				verdict, eqRep.BaseRef, eqRep.Equivalent, eqRep.Divergent, eqRep.Skipped, eqRep.ElapsedMs)
+		}
+		if eqRep.Divergent > 0 {
+			return 1
+		}
+		return 0
 	}
 
 	changed, repoRoot, err := diff.GitChangedLines(wd, *baseRef)

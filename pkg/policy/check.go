@@ -82,6 +82,13 @@ func CheckDir(dir string, p *Policy) ([]report.Finding, error) {
 	if p == nil {
 		return nil, nil
 	}
+	if len(p.Extends) > 0 && len(p.resolvedChain) == 0 {
+		resolved, err := resolveExtends(p, dir, "<memory>", nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		p = resolved
+	}
 	if err := Validate(p); err != nil {
 		return nil, err
 	}
@@ -116,6 +123,11 @@ func CheckDir(dir string, p *Policy) ([]report.Finding, error) {
 		}
 		findings = append(findings, pf...)
 	}
+	v2Findings, err := checkV2Rules(dir, files, p, cache)
+	if err != nil {
+		return nil, err
+	}
+	findings = append(findings, v2Findings...)
 	if len(p.FileRules) > 0 {
 		findings = append(findings, checkFileRules(files, p.FileRules, cache)...)
 	}

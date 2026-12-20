@@ -36,6 +36,8 @@ func run(args []string) int {
 			return runBinaryAudit(args[1:])
 		case "test":
 			return runTest(args[1:])
+		case "auto-test":
+			return runAutoTest(args[1:])
 		case "fix":
 			return runFix(args[1:])
 		case "watch":
@@ -80,7 +82,7 @@ func runProve(args []string) int {
 	verbose := fs.Bool("v", false, "print every proved function")
 	showVersion := fs.Bool("version", false, "print syubil version and exit")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage:\n  syubil verify [--mode pre-commit|verify|full|release] [flags] [dir]\n  syubil hook <pre-commit|pre-push> [flags]\n  syubil policy <validate|init> [flags]\n  syubil binary-audit [--config syubil.toml] [--pkg ./cmd/...] [--json] [dir]\n  syubil check [flags] [paths...]\n  syubil test [flags] [paths...]\n  syubil fix [--dry-run|--write] [flags] [paths...]\n  syubil watch [--interval 250ms] [flags] [paths...]\n  syubil doctor [--install] [dir]\n  syubil mutate [--static-only] [--min-score N] [dir]\n  syubil diff [--base origin/main] [flags] [base]\n  syubil fuzz [--dry-run|--write|--run] [--fuzztime 2s] [paths...]\n  syubil explain [--list] [--json] [RULE_ID]\n  syubil bench [--baseline a.txt] [--current b.txt] [--policy syubil.toml]\n  syubil compat [--json] <old-dir> <new-dir>\n  syubil cov [--profile coverage.out] [--badge syubil-badge.svg] [--min N] [paths...]\n  syubil lsp\n  syubil init [--ci] [--force] [syubil.toml]\n  syubil baseline [flags] [paths...]\n  syubil [flags] [packages or .go files]\n  syubil lockcheck [flags] [dirs...]\n  syubil infer [flags] [paths...]\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n  syubil verify [--mode pre-commit|verify|full|release] [flags] [dir]\n  syubil hook <pre-commit|pre-push> [flags]\n  syubil policy <validate|check|explain|schema|init> [flags]\n  syubil binary-audit [--config syubil.toml] [--pkg ./cmd/...] [--json] [dir]\n  syubil check [flags] [paths...]\n  syubil test [flags] [paths...]\n  syubil auto-test [--dry-run] [--race] [--timeout 10s] [--max-cases 32] [--json] [paths...]\n  syubil fix [--dry-run|--write] [flags] [paths...]\n  syubil watch [--interval 250ms] [flags] [paths...]\n  syubil doctor [--install] [dir]\n  syubil mutate [--static-only] [--min-score N] [dir]\n  syubil diff [--base origin/main] [--equiv] [flags] [base]\n  syubil fuzz [--dry-run|--write|--run] [--fuzztime 2s] [paths...]\n  syubil explain [--list] [--json] [RULE_ID]\n  syubil bench [--baseline a.txt] [--current b.txt] [--policy syubil.toml]\n  syubil compat [--json] <old-dir> <new-dir>\n  syubil cov [--profile coverage.out] [--badge syubil-badge.svg] [--min N] [paths...]\n  syubil lsp\n  syubil init [--ci] [--force] [syubil.toml]\n  syubil baseline [flags] [paths...]\n  syubil [flags] [packages or .go files]\n  syubil lockcheck [flags] [dirs...]\n  syubil infer [flags] [paths...]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 

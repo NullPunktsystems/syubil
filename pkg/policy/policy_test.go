@@ -61,7 +61,7 @@ func TestParseAndValidateRejections(t *testing.T) {
 		},
 		{
 			name: "bad version",
-			json: `{"version":"2"}`,
+			json: `{"version":"99"}`,
 			want: "unsupported version",
 		},
 		{
