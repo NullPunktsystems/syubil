@@ -44,7 +44,7 @@ type PackageFileList struct {
 }
 
 // ParsedPackage holds the single-pass parsed ASTs, raw source bytes, and
-// precomputed ImportFlags bitmasks for one Go package.
+// precomputed ImportFlags/SyntaxFlags bitmasks + FileFacts for one Go package.
 type ParsedPackage struct {
 	Dir        string
 	Name       string
@@ -58,7 +58,72 @@ type ParsedPackage struct {
 	RawSources [][]byte
 	FileFlags  []ImportFlags
 	ImportSet  ImportFlags
+	FileSyntax []SyntaxFlags
+	SyntaxSet  SyntaxFlags
+	FileFacts  []FileFacts
+	Imports    []string // deduplicated sorted package-level imports
 	ParseErrs  []string
+}
+
+// FilterFilesBySyntax returns only the files in pkg whose precomputed FileSyntax
+// matches any bit in mask. If the package-level SyntaxSet does not intersect mask,
+// it returns (nil, nil) in ~1 ns with zero allocations.
+func (p *ParsedPackage) FilterFilesBySyntax(mask SyntaxFlags) ([]*ast.File, []string) {
+	if p == nil || p.SyntaxSet&mask == 0 {
+		return nil, nil
+	}
+	allMatch := true
+	for _, fl := range p.FileSyntax {
+		if fl&mask == 0 {
+			allMatch = false
+			break
+		}
+	}
+	if allMatch {
+		return p.Files, p.FilePaths
+	}
+	files := make([]*ast.File, 0, len(p.Files))
+	paths := make([]string, 0, len(p.FilePaths))
+	for i, fl := range p.FileSyntax {
+		if fl&mask != 0 {
+			files = append(files, p.Files[i])
+			paths = append(paths, p.FilePaths[i])
+		}
+	}
+	return files, paths
+}
+
+// FilterFilesCombined returns files matching BOTH impMask (if non-zero) and
+// synMask (if non-zero).
+func (p *ParsedPackage) FilterFilesCombined(impMask ImportFlags, synMask SyntaxFlags) ([]*ast.File, []string) {
+	if p == nil {
+		return nil, nil
+	}
+	if impMask != 0 && p.ImportSet&impMask == 0 {
+		return nil, nil
+	}
+	if synMask != 0 && p.SyntaxSet&synMask == 0 {
+		return nil, nil
+	}
+	allMatch := true
+	for i := range p.Files {
+		if (impMask != 0 && p.FileFlags[i]&impMask == 0) || (synMask != 0 && p.FileSyntax[i]&synMask == 0) {
+			allMatch = false
+			break
+		}
+	}
+	if allMatch {
+		return p.Files, p.FilePaths
+	}
+	files := make([]*ast.File, 0, len(p.Files))
+	paths := make([]string, 0, len(p.FilePaths))
+	for i := range p.Files {
+		if (impMask == 0 || p.FileFlags[i]&impMask != 0) && (synMask == 0 || p.FileSyntax[i]&synMask != 0) {
+			files = append(files, p.Files[i])
+			paths = append(paths, p.FilePaths[i])
+		}
+	}
+	return files, paths
 }
 
 // FilterFiles returns only the files in pkg whose precomputed FileFlags match
@@ -188,9 +253,44 @@ func DiscoverPackages(dir string, opts Options) ([]PackageFileList, error) {
 	return out, nil
 }
 
+// ParsedWorkspace holds a reusable single-pass parsed workspace that can be
+// shared across multiple verification stages (e.g. syubil verify) without
+// re-walking or re-parsing files.
+type ParsedWorkspace struct {
+	RootDir    string
+	Discovered []PackageFileList
+	Packages   []*ParsedPackage
+	ByDir      map[string]*ParsedPackage
+}
+
+// ParseWorkspaceShared discovers and parses dir once into a reusable ParsedWorkspace.
+func ParseWorkspaceShared(dir string, opts Options) (*ParsedWorkspace, error) {
+	absRoot, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	discovered, err := DiscoverPackages(absRoot, opts)
+	if err != nil {
+		return nil, err
+	}
+	pkgs := ParseDiscovered(discovered, opts)
+	byDir := make(map[string]*ParsedPackage, len(pkgs))
+	for _, p := range pkgs {
+		if p != nil {
+			byDir[p.Dir] = p
+		}
+	}
+	return &ParsedWorkspace{
+		RootDir:    absRoot,
+		Discovered: discovered,
+		Packages:   pkgs,
+		ByDir:      byDir,
+	}, nil
+}
+
 // ParseWorkspace discovers and parses every build-matching .go file under dir
 // EXACTLY ONCE in parallel across runtime.NumCPU() workers, computing
-// ImportFlags bitmasks per file and per package in the same pass.
+// ImportFlags and SyntaxFlags bitmasks per file and per package in the same pass.
 func ParseWorkspace(dir string, opts Options) ([]*ParsedPackage, error) {
 	discovered, err := DiscoverPackages(dir, opts)
 	if err != nil {
@@ -218,6 +318,8 @@ func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackag
 		relPath  string
 		raw      []byte
 		flags    ImportFlags
+		syntax   SyntaxFlags
+		facts    FileFacts
 		parseErr string
 		skipped  bool
 	}
@@ -311,12 +413,15 @@ func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackag
 				}
 
 				fl := ComputeFlags(parsed, src)
+				syn, facts := ExtractSyntaxAndFacts(parsed, fullPath)
 				pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{
 					astFile:  parsed,
 					fullPath: fullPath,
 					relPath:  jb.relName,
 					raw:      src,
 					flags:    fl,
+					syntax:   syn,
+					facts:    facts,
 				}
 			}
 		}()
@@ -334,6 +439,9 @@ func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackag
 		pkg.RelPaths = make([]string, 0, len(outs))
 		pkg.RawSources = make([][]byte, 0, len(outs))
 		pkg.FileFlags = make([]ImportFlags, 0, len(outs))
+		pkg.FileSyntax = make([]SyntaxFlags, 0, len(outs))
+		pkg.FileFacts = make([]FileFacts, 0, len(outs))
+		impSeen := make(map[string]struct{}, 16)
 
 		for _, fo := range outs {
 			if fo.parseErr != "" {
@@ -348,9 +456,21 @@ func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackag
 			pkg.RawSources = append(pkg.RawSources, fo.raw)
 			pkg.FileFlags = append(pkg.FileFlags, fo.flags)
 			pkg.ImportSet |= fo.flags
+			pkg.FileSyntax = append(pkg.FileSyntax, fo.syntax)
+			pkg.SyntaxSet |= fo.syntax
+			pkg.FileFacts = append(pkg.FileFacts, fo.facts)
+			for _, imp := range fo.facts.Imports {
+				if _, ok := impSeen[imp]; !ok {
+					impSeen[imp] = struct{}{}
+					pkg.Imports = append(pkg.Imports, imp)
+				}
+			}
 			if pkg.Name == "" && fo.astFile.Name != nil {
 				pkg.Name = strings.TrimSuffix(fo.astFile.Name.Name, "_test")
 			}
+		}
+		if len(pkg.Imports) > 1 {
+			sort.Strings(pkg.Imports)
 		}
 		if len(pkg.Files) == 0 {
 			continue

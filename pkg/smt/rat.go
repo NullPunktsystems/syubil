@@ -63,6 +63,13 @@ func RatFloat(f float64) Rat {
 	if math.Trunc(f) == f && f >= math.MinInt64/2 && f <= math.MaxInt64/2 {
 		return RatInt(int64(f))
 	}
+	// Fast-path for common dyadic floats (halves, quarters, eighths) without big.Rat allocation.
+	if f2 := f * 2; math.Trunc(f2) == f2 && f2 >= math.MinInt64/2 && f2 <= math.MaxInt64/2 {
+		return RatFrac(int64(f2), 2)
+	}
+	if f4 := f * 4; math.Trunc(f4) == f4 && f4 >= math.MinInt64/2 && f4 <= math.MaxInt64/2 {
+		return RatFrac(int64(f4), 4)
+	}
 	br := new(big.Rat).SetFloat64(f)
 	if br == nil {
 		panic(fmt.Sprintf("smt: failed to convert float %v to Rat", f))
@@ -151,7 +158,11 @@ func (r Rat) Add(o Rat) Rat {
 		return r
 	}
 	if r.big == nil && o.big == nil {
-		if r.den == o.den {
+		if r.den == 1 && o.den == 1 {
+			if s, ok := add64(r.num, o.num); ok {
+				return Rat{num: s, den: 1}
+			}
+		} else if r.den == o.den {
 			if s, ok := add64(r.num, o.num); ok {
 				return RatFrac(s, r.den)
 			}
@@ -186,6 +197,11 @@ func (r Rat) Mul(o Rat) Rat {
 		return RatZero
 	}
 	if r.big == nil && o.big == nil {
+		if r.den == 1 && o.den == 1 {
+			if prod, ok := mul64(r.num, o.num); ok {
+				return Rat{num: prod, den: 1}
+			}
+		}
 		g1 := gcd64(abs64(r.num), o.den)
 		g2 := gcd64(abs64(o.num), r.den)
 		n1 := r.num / g1

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NullPunktsystems/syubil/pkg/alloccheck"
@@ -90,11 +91,15 @@ func buildProverBundle(cfg *config.Config) proverBundle {
 }
 
 func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config, string, error) {
-	start := time.Now()
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil, nil, "", err
 	}
+	return executeCheckInDir(wd, paths, cf, nil)
+}
+
+func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastparse.ParsedWorkspace) (*report.Report, *config.Config, string, error) {
+	start := time.Now()
 	cfg, err := resolveConfig(wd, cf)
 	if err != nil {
 		return nil, nil, "", err
@@ -121,7 +126,7 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 		store, _ = cache.Open("")
 	}
 	cfgHash := cfg.ConfigHash()
-	checkCfgHash := "v0.9-check:" + cfgHash
+	checkCfgHash := "v0.10-check:" + cfgHash
 	if cf.typed {
 		checkCfgHash += ":typed"
 	}
@@ -142,9 +147,12 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 		outcomes []pkgOutcome
 	)
 
-	if discovered, ok := discoverFastPackages(paths, wd, fpOpts); ok {
+	if shared != nil && len(paths) == 1 && (paths[0] == "./..." || paths[0] == "...") {
+		pkgCount = len(shared.Discovered)
+		outcomes = runFastPackages(shared.Discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
+	} else if discovered, ok := discoverFastPackages(paths, wd, fpOpts); ok {
 		pkgCount = len(discovered)
-		outcomes = runFastPackages(discovered, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
+		outcomes = runFastPackages(discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
 	} else {
 		ws, err := workspace.Load(paths, workspace.Options{
 			IncludeTests: cfg.IncludeTests,
@@ -259,6 +267,7 @@ func discoverFastPackages(paths []string, wd string, opts fastparse.Options) ([]
 
 func runFastPackages(
 	discovered []fastparse.PackageFileList,
+	shared *fastparse.ParsedWorkspace,
 	wd string,
 	cfg *config.Config,
 	bundle proverBundle,
@@ -285,6 +294,7 @@ func runFastPackages(
 			}
 		}
 		hits := store.LookupPackagesParallel(probes, checkCfgHash, workers)
+		store.ExpandInvalidatedHits(probes, hits)
 		for i, hit := range hits {
 			if hit.Hit && hit.Result != nil {
 				outcomes[i] = pkgOutcome{
@@ -308,7 +318,30 @@ func runFastPackages(
 		return outcomes
 	}
 
-	parsed := fastparse.ParseDiscovered(missedPkgs, fpOpts)
+	var parsed []*fastparse.ParsedPackage
+	if shared != nil && len(shared.ByDir) > 0 {
+		var needParse []fastparse.PackageFileList
+		parsed = make([]*fastparse.ParsedPackage, 0, len(missedPkgs))
+		for _, mp := range missedPkgs {
+			if p, ok := shared.ByDir[mp.Dir]; ok {
+				parsed = append(parsed, p)
+			} else {
+				needParse = append(needParse, mp)
+			}
+		}
+		if len(needParse) > 0 {
+			parsed = append(parsed, fastparse.ParseDiscovered(needParse, fpOpts)...)
+		}
+	} else {
+		parsed = fastparse.ParseDiscovered(missedPkgs, fpOpts)
+	}
+
+	// Schedule largest packages first to avoid tail stragglers across workers.
+	if len(parsed) > 1 {
+		sort.Slice(parsed, func(i, j int) bool {
+			return len(parsed[i].Files) > len(parsed[j].Files)
+		})
+	}
 
 	missedByDir := make(map[string]int, len(missedPkgs))
 	for j, mp := range missedPkgs {
@@ -329,6 +362,7 @@ func runFastPackages(
 					store.PutPackage(&cache.PackageResult{
 						PkgKey:     mp.Dir,
 						ConfigHash: checkCfgHash,
+						ImportPath: mp.ImportPath,
 						Functions:  0,
 						Files:      stamps,
 					})
@@ -345,18 +379,19 @@ func runFastPackages(
 		nWorkers = 1
 	}
 
-	jobs := make(chan int, len(parsed))
-	for i := range parsed {
-		jobs <- i
-	}
-	close(jobs)
-
+	// Lock-free atomic work-stealing index dispatch.
+	var nextIdx atomic.Int64
+	total := int64(len(parsed))
 	var wg sync.WaitGroup
 	for w := 0; w < nWorkers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := range jobs {
+			for {
+				j := int(nextIdx.Add(1) - 1)
+				if int64(j) >= total {
+					return
+				}
 				pkg := parsed[j]
 				if pkg == nil {
 					continue
@@ -365,8 +400,7 @@ func runFastPackages(
 				if !ok {
 					continue
 				}
-				oc := analyzeFastPackage(pkg, discovered[origIdx].RelFiles, wd, cfg, bundle, store, cfgHash, checkCfgHash)
-				outcomes[origIdx] = oc
+				outcomes[origIdx] = analyzeFastPackage(pkg, discovered[origIdx].RelFiles, wd, cfg, bundle, store, cfgHash, checkCfgHash)
 			}
 		}()
 	}
@@ -432,6 +466,8 @@ func analyzeFastPackage(
 			store.PutPackage(&cache.PackageResult{
 				PkgKey:     pkg.Dir,
 				ConfigHash: checkCfgHash,
+				ImportPath: pkg.ImportPath,
+				Imports:    pkg.Imports,
 				Functions:  int32(funcCount),
 				Findings:   reportFindingsToCached(findings),
 				Files:      stamps,
@@ -524,8 +560,12 @@ func runPackageAnalyzers(
 		}
 	}
 
-	// 1. Formal contract prover + SMT solver (only when //syubil: or //prove: contracts exist).
-	if len(nonTestAST) > 0 && pkgFlags.Has(fastparse.HasContracts) {
+	// 1. Formal contract prover + SMT solver (only when actual //syubil: or //prove: comment directives exist).
+	hasContracts := pkgFlags.Has(fastparse.HasContracts)
+	if fpPkg != nil {
+		hasContracts = fpPkg.SyntaxSet.Has(fastparse.SynSyubilSpec)
+	}
+	if len(nonTestAST) > 0 && hasContracts {
 		if pres, err := prover.VerifyDirCached(pkgDir, store, cfgHash); err == nil && pres != nil {
 			for _, fn := range pres.Functions {
 				if fn.Proved {
@@ -643,7 +683,7 @@ func runPackageAnalyzers(
 		return findings
 	}
 
-	// Helper to narrow files via fastparse ImportFlags in ~2 ns when available.
+	// Helper to narrow files via fastparse ImportFlags / SyntaxFlags in ~1-2 ns.
 	filterMask := func(mask fastparse.ImportFlags) []*ast.File {
 		if fpPkg != nil {
 			files, _ := fpPkg.FilterFiles(mask)
@@ -654,10 +694,21 @@ func runPackageAnalyzers(
 		}
 		return allAST
 	}
+	filterSyn := func(mask fastparse.SyntaxFlags) []*ast.File {
+		if fpPkg != nil {
+			files, _ := fpPkg.FilterFilesBySyntax(mask)
+			return files
+		}
+		return allAST
+	}
 
 	// 4. Safety (SYUBIL006..SYUBIL010), Alloc (SYUBIL011), Security (SYUBIL012..SYUBIL013).
-	addFiltered(safety.CheckFiles(fset, importPath, allAST, bundle.safety))
-	addFiltered(alloccheck.CheckFiles(fset, importPath, allAST, bundle.alloc))
+	if files := filterSyn(fastparse.SynDiv | fastparse.SynSliceIndex | fastparse.SynTypeAssert | fastparse.SynFloat | fastparse.SynDefer | fastparse.SynLoop | fastparse.SynCall); len(files) > 0 {
+		addFiltered(safety.CheckFiles(fset, importPath, files, bundle.safety))
+	}
+	if files := filterSyn(fastparse.SynLoop); len(files) > 0 {
+		addFiltered(alloccheck.CheckFiles(fset, importPath, files, bundle.alloc))
+	}
 	addFiltered(security.CheckFiles(fset, importPath, allAST, bundle.security))
 
 	// 5. ImportFlags pre-filtered provers (~2 ns skip on irrelevant files).
@@ -677,15 +728,27 @@ func runPackageAnalyzers(
 		addFiltered(racecheck.CheckFiles(fset, importPath, files, bundle.race))
 	}
 
-	// 6. Whole-AST provers (SYUBIL019..SYUBIL023, SYUBIL031, SYUBIL033..SYUBIL035).
-	addFiltered(concurrency.CheckFiles(fset, importPath, allAST, bundle.conc))
+	// 6. SyntaxFlags-gated AST provers (SYUBIL019..SYUBIL023, SYUBIL031, SYUBIL033..SYUBIL035).
+	if pkgFlags.Has(fastparse.HasOS) {
+		addFiltered(concurrency.CheckFiles(fset, importPath, allAST, bundle.conc))
+	} else if files := filterSyn(fastparse.SynGoStmt | fastparse.SynChan | fastparse.SynSelect | fastparse.SynLock | fastparse.SynDefer); len(files) > 0 {
+		addFiltered(concurrency.CheckFiles(fset, importPath, files, bundle.conc))
+	}
 	addFiltered(complexity.CheckFiles(fset, importPath, allAST, bundle.comp))
 	addFiltered(hygiene.CheckFiles(fset, importPath, allAST, bundle.hyg))
-	addFiltered(deadcode.CheckFiles(fset, importPath, allAST, bundle.dead))
-	addFiltered(errcheck.CheckFiles(fset, importPath, allAST, bundle.errchk))
-	addFiltered(nilflow.CheckFiles(fset, importPath, allAST, bundle.nilfl))
-	addFiltered(structcheck.CheckFiles(fset, importPath, allAST, bundle.structchk))
-	if len(nonTestAST) > 0 {
+	if files := filterSyn(fastparse.SynIf | fastparse.SynSwitch | fastparse.SynLoop); len(files) > 0 {
+		addFiltered(deadcode.CheckFiles(fset, importPath, files, bundle.dead))
+	}
+	if files := filterSyn(fastparse.SynCall); len(files) > 0 {
+		addFiltered(errcheck.CheckFiles(fset, importPath, files, bundle.errchk))
+	}
+	if files := filterSyn(fastparse.SynPtr | fastparse.SynSliceIndex | fastparse.SynMap | fastparse.SynCall | fastparse.SynTypeAssert); len(files) > 0 {
+		addFiltered(nilflow.CheckFiles(fset, importPath, files, bundle.nilfl))
+	}
+	if files := filterSyn(fastparse.SynStructDecl | fastparse.SynReturnErr | fastparse.SynIf | fastparse.SynSwitch | fastparse.SynLoop | fastparse.SynClosure); len(files) > 0 {
+		addFiltered(structcheck.CheckFiles(fset, importPath, files, bundle.structchk))
+	}
+	if len(nonTestAST) > 0 && (fpPkg == nil || fpPkg.SyntaxSet.Has(fastparse.SynClose|fastparse.SynDefer|fastparse.SynCall)) {
 		addFiltered(lifecycle.CheckFiles(fset, importPath, nonTestAST, bundle.life))
 	}
 	if bundle.typed && bundle.typeAnalyzer != nil {

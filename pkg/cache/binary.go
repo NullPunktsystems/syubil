@@ -11,8 +11,8 @@ import (
 
 const (
 	indexFileName   = "index.bin"
-	indexMagic      = "SYUBILX1"
-	indexVersion    = uint32(1)
+	indexMagic      = "SYUBILX2"
+	indexVersion    = uint32(2)
 	indexHeaderSize = 20 // 8 magic + 4 version + 4 flags + 4 bodyLen
 	indexTrailerLen = 4  // 4 crc32 IEEE
 )
@@ -32,6 +32,10 @@ type binWriter struct {
 	buf []byte
 }
 
+func (w *binWriter) putUvarint(v uint64) {
+	w.buf = binary.AppendUvarint(w.buf, v)
+}
+
 func (w *binWriter) putUint32(v uint32) {
 	w.buf = binary.LittleEndian.AppendUint32(w.buf, v)
 }
@@ -45,12 +49,12 @@ func (w *binWriter) putInt64(v int64) {
 }
 
 func (w *binWriter) putString(s string) {
-	w.putUint32(uint32(len(s)))
+	w.putUvarint(uint64(len(s)))
 	w.buf = append(w.buf, s...)
 }
 
 func (w *binWriter) putBytes(b []byte) {
-	w.putUint32(uint32(len(b)))
+	w.putUvarint(uint64(len(b)))
 	w.buf = append(w.buf, b...)
 }
 
@@ -61,6 +65,18 @@ type binReader struct {
 
 func (r *binReader) rem() int {
 	return len(r.data) - r.pos
+}
+
+func (r *binReader) readUvarint() (uint64, error) {
+	if r.pos >= len(r.data) {
+		return 0, errCorruptIndex
+	}
+	v, n := binary.Uvarint(r.data[r.pos:])
+	if n <= 0 {
+		return 0, errCorruptIndex
+	}
+	r.pos += n
+	return v, nil
 }
 
 func (r *binReader) readUint32() (uint32, error) {
@@ -87,12 +103,15 @@ func (r *binReader) readInt64() (int64, error) {
 }
 
 func (r *binReader) readString() (string, error) {
-	n, err := r.readUint32()
+	n, err := r.readUvarint()
 	if err != nil {
 		return "", err
 	}
-	if int(n) < 0 || r.rem() < int(n) {
+	if n > uint64(r.rem()) {
 		return "", errCorruptIndex
+	}
+	if n == 0 {
+		return "", nil
 	}
 	s := string(r.data[r.pos : r.pos+int(n)])
 	r.pos += int(n)
@@ -100,11 +119,11 @@ func (r *binReader) readString() (string, error) {
 }
 
 func (r *binReader) readBytes() ([]byte, error) {
-	n, err := r.readUint32()
+	n, err := r.readUvarint()
 	if err != nil {
 		return nil, err
 	}
-	if int(n) < 0 || r.rem() < int(n) {
+	if n > uint64(r.rem()) {
 		return nil, errCorruptIndex
 	}
 	if n == 0 {
@@ -126,20 +145,74 @@ func (r *binReader) readHash32() ([32]byte, error) {
 	return h, nil
 }
 
+// stringInterner deduplicates repeated strings (RuleID, Kind, Severity, Package,
+// File, ConfigHash, Imports) into compact uvarint indices in index.bin v2.
+type stringInterner struct {
+	index map[string]uint32
+	list  []string
+}
+
+func newStringInterner(capHint int) *stringInterner {
+	return &stringInterner{
+		index: make(map[string]uint32, capHint),
+		list:  make([]string, 0, capHint),
+	}
+}
+
+func (si *stringInterner) id(s string) uint32 {
+	if id, ok := si.index[s]; ok {
+		return id
+	}
+	id := uint32(len(si.list))
+	si.index[s] = id
+	si.list = append(si.list, s)
+	return id
+}
+
 func encodeIndex(pkgs map[string]*PackageResult, kv map[string]kvEntry) []byte {
-	// Estimate capacity to minimize reallocations.
-	est := indexHeaderSize + indexTrailerLen + 8 + len(pkgs)*256 + len(kv)*128
+	// Pre-intern repeated metadata strings to shrink index.bin and cut decode allocs.
+	si := newStringInterner(64 + len(pkgs)*4)
+	for _, pkg := range pkgs {
+		si.id(pkg.ConfigHash)
+		si.id(pkg.ImportPath)
+		for _, imp := range pkg.Imports {
+			si.id(imp)
+		}
+		for _, fd := range pkg.Findings {
+			si.id(fd.RuleID)
+			si.id(fd.Kind)
+			si.id(fd.Status)
+			si.id(fd.Severity)
+			si.id(fd.Package)
+			si.id(fd.File)
+		}
+	}
+
+	est := indexHeaderSize + indexTrailerLen + 16 + len(si.list)*24 + len(pkgs)*192 + len(kv)*128
 	w := binWriter{buf: make([]byte, indexHeaderSize, est)}
 
-	// Package table.
-	w.putUint32(uint32(len(pkgs)))
+	// 1. String table.
+	w.putUvarint(uint64(len(si.list)))
+	for _, s := range si.list {
+		w.putString(s)
+	}
+
+	// 2. Package table.
+	w.putUvarint(uint64(len(pkgs)))
 	for _, pkg := range pkgs {
 		w.putString(pkg.PkgKey)
-		w.putString(pkg.ConfigHash)
+		w.putUvarint(uint64(si.id(pkg.ConfigHash)))
+		w.putUvarint(uint64(si.id(pkg.ImportPath)))
+		w.putInt64(pkg.DirMtimeUnixNano)
 		w.putInt64(pkg.UpdatedUnixNano)
 		w.putInt32(pkg.Functions)
 
-		w.putUint32(uint32(len(pkg.Files)))
+		w.putUvarint(uint64(len(pkg.Imports)))
+		for _, imp := range pkg.Imports {
+			w.putUvarint(uint64(si.id(imp)))
+		}
+
+		w.putUvarint(uint64(len(pkg.Files)))
 		for _, f := range pkg.Files {
 			w.putString(f.RelPath)
 			w.putInt64(f.MtimeUnixNano)
@@ -147,15 +220,15 @@ func encodeIndex(pkgs map[string]*PackageResult, kv map[string]kvEntry) []byte {
 			w.buf = append(w.buf, f.SHA256[:]...)
 		}
 
-		w.putUint32(uint32(len(pkg.Findings)))
+		w.putUvarint(uint64(len(pkg.Findings)))
 		for _, fd := range pkg.Findings {
-			w.putString(fd.RuleID)
-			w.putString(fd.Kind)
-			w.putString(fd.Status)
-			w.putString(fd.Severity)
-			w.putString(fd.Package)
+			w.putUvarint(uint64(si.id(fd.RuleID)))
+			w.putUvarint(uint64(si.id(fd.Kind)))
+			w.putUvarint(uint64(si.id(fd.Status)))
+			w.putUvarint(uint64(si.id(fd.Severity)))
+			w.putUvarint(uint64(si.id(fd.Package)))
 			w.putString(fd.Function)
-			w.putString(fd.File)
+			w.putUvarint(uint64(si.id(fd.File)))
 			w.putInt32(fd.Line)
 			w.putInt32(fd.Col)
 			w.putString(fd.Message)
@@ -165,8 +238,8 @@ func encodeIndex(pkgs map[string]*PackageResult, kv map[string]kvEntry) []byte {
 		w.putBytes(pkg.Payload)
 	}
 
-	// Generic KV table.
-	w.putUint32(uint32(len(kv)))
+	// 3. Generic KV table.
+	w.putUvarint(uint64(len(kv)))
 	for k, e := range kv {
 		w.putString(k)
 		w.putInt64(e.updatedUnixNano)
@@ -207,17 +280,43 @@ func decodeIndex(data []byte) (map[string]*PackageResult, map[string]kvEntry, er
 
 	r := binReader{data: data[indexHeaderSize : len(data)-indexTrailerLen]}
 
-	numPkgs, err := r.readUint32()
-	if err != nil {
-		return nil, nil, err
+	// 1. String table.
+	numStrs, err := r.readUvarint()
+	if err != nil || numStrs > uint64(r.rem()) {
+		return nil, nil, errCorruptIndex
+	}
+	strTab := make([]string, numStrs)
+	for i := uint64(0); i < numStrs; i++ {
+		if strTab[i], err = r.readString(); err != nil {
+			return nil, nil, err
+		}
+	}
+	readInterned := func() (string, error) {
+		idx, err := r.readUvarint()
+		if err != nil || idx >= numStrs {
+			return "", errCorruptIndex
+		}
+		return strTab[idx], nil
+	}
+
+	// 2. Package table.
+	numPkgs, err := r.readUvarint()
+	if err != nil || numPkgs > uint64(r.rem()) {
+		return nil, nil, errCorruptIndex
 	}
 	pkgs := make(map[string]*PackageResult, minInt(int(numPkgs), 1024))
-	for i := uint32(0); i < numPkgs; i++ {
+	for i := uint64(0); i < numPkgs; i++ {
 		pkg := &PackageResult{}
 		if pkg.PkgKey, err = r.readString(); err != nil {
 			return nil, nil, err
 		}
-		if pkg.ConfigHash, err = r.readString(); err != nil {
+		if pkg.ConfigHash, err = readInterned(); err != nil {
+			return nil, nil, err
+		}
+		if pkg.ImportPath, err = readInterned(); err != nil {
+			return nil, nil, err
+		}
+		if pkg.DirMtimeUnixNano, err = r.readInt64(); err != nil {
 			return nil, nil, err
 		}
 		if pkg.UpdatedUnixNano, err = r.readInt64(); err != nil {
@@ -227,16 +326,29 @@ func decodeIndex(data []byte) (map[string]*PackageResult, map[string]kvEntry, er
 			return nil, nil, err
 		}
 
-		numFiles, err := r.readUint32()
+		numImps, err := r.readUvarint()
+		if err != nil || numImps > uint64(r.rem()) {
+			return nil, nil, errCorruptIndex
+		}
+		if numImps > 0 {
+			pkg.Imports = make([]string, numImps)
+			for j := uint64(0); j < numImps; j++ {
+				if pkg.Imports[j], err = readInterned(); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+
+		numFiles, err := r.readUvarint()
 		if err != nil {
 			return nil, nil, err
 		}
 		if numFiles > 0 {
-			if r.rem() < int(numFiles)*48 {
+			if uint64(r.rem()) < numFiles*48 {
 				return nil, nil, errCorruptIndex
 			}
 			pkg.Files = make([]FileStamp, numFiles)
-			for j := uint32(0); j < numFiles; j++ {
+			for j := uint64(0); j < numFiles; j++ {
 				if pkg.Files[j].RelPath, err = r.readString(); err != nil {
 					return nil, nil, err
 				}
@@ -252,36 +364,36 @@ func decodeIndex(data []byte) (map[string]*PackageResult, map[string]kvEntry, er
 			}
 		}
 
-		numFindings, err := r.readUint32()
+		numFindings, err := r.readUvarint()
 		if err != nil {
 			return nil, nil, err
 		}
 		if numFindings > 0 {
-			if r.rem() < int(numFindings)*44 {
+			if uint64(r.rem()) < numFindings*16 {
 				return nil, nil, errCorruptIndex
 			}
 			pkg.Findings = make([]CachedFinding, numFindings)
-			for j := uint32(0); j < numFindings; j++ {
+			for j := uint64(0); j < numFindings; j++ {
 				f := &pkg.Findings[j]
-				if f.RuleID, err = r.readString(); err != nil {
+				if f.RuleID, err = readInterned(); err != nil {
 					return nil, nil, err
 				}
-				if f.Kind, err = r.readString(); err != nil {
+				if f.Kind, err = readInterned(); err != nil {
 					return nil, nil, err
 				}
-				if f.Status, err = r.readString(); err != nil {
+				if f.Status, err = readInterned(); err != nil {
 					return nil, nil, err
 				}
-				if f.Severity, err = r.readString(); err != nil {
+				if f.Severity, err = readInterned(); err != nil {
 					return nil, nil, err
 				}
-				if f.Package, err = r.readString(); err != nil {
+				if f.Package, err = readInterned(); err != nil {
 					return nil, nil, err
 				}
 				if f.Function, err = r.readString(); err != nil {
 					return nil, nil, err
 				}
-				if f.File, err = r.readString(); err != nil {
+				if f.File, err = readInterned(); err != nil {
 					return nil, nil, err
 				}
 				if f.Line, err = r.readInt32(); err != nil {
@@ -305,12 +417,13 @@ func decodeIndex(data []byte) (map[string]*PackageResult, map[string]kvEntry, er
 		pkgs[pkg.PkgKey] = pkg
 	}
 
-	numKV, err := r.readUint32()
-	if err != nil {
-		return nil, nil, err
+	// 3. Generic KV table.
+	numKV, err := r.readUvarint()
+	if err != nil || numKV > uint64(r.rem()) {
+		return nil, nil, errCorruptIndex
 	}
 	kv := make(map[string]kvEntry, minInt(int(numKV), 1024))
-	for i := uint32(0); i < numKV; i++ {
+	for i := uint64(0); i < numKV; i++ {
 		k, err := r.readString()
 		if err != nil {
 			return nil, nil, err

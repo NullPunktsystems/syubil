@@ -11,9 +11,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
@@ -215,7 +217,7 @@ func AnalyzeFiles(root string, files []string, opts Options) ([]report.Finding, 
 	}
 
 	var findings []report.Finding
-	for _, f := range files {
+	checkOne := func(f string) (*report.Finding, error) {
 		fullPath := f
 		relPath := f
 		if filepath.IsAbs(f) {
@@ -227,20 +229,64 @@ func AnalyzeFiles(root string, files []string, opts Options) ([]report.Finding, 
 		}
 		normRel := normalizeRelPath(relPath)
 		if matchesAnyPattern(normRel, opts.Config.ExcludePaths) {
-			continue
+			return nil, nil
 		}
 		if !matchesExtensions(normRel, opts.Config.Extensions) {
-			continue
+			return nil, nil
 		}
 		data, err := os.ReadFile(fullPath)
 		if err != nil {
 			if os.IsNotExist(err) {
-				continue
+				return nil, nil
 			}
 			return nil, fmt.Errorf("lineguard: read %q: %w", fullPath, err)
 		}
-		if finding := CheckFile(normRel, data, opts.Config); finding != nil {
-			findings = append(findings, *finding)
+		return CheckFile(normRel, data, opts.Config), nil
+	}
+
+	if len(files) < 16 {
+		for _, f := range files {
+			finding, err := checkOne(f)
+			if err != nil {
+				return nil, err
+			}
+			if finding != nil {
+				findings = append(findings, *finding)
+			}
+		}
+	} else {
+		workers := runtime.NumCPU()
+		if workers > len(files) {
+			workers = len(files)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		perFile := make([]*report.Finding, len(files))
+		errs := make([]error, len(files))
+		jobs := make(chan int, len(files))
+		for i := range files {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					perFile[idx], errs[idx] = checkOne(files[idx])
+				}
+			}()
+		}
+		wg.Wait()
+		for i := range files {
+			if errs[i] != nil {
+				return nil, errs[i]
+			}
+			if perFile[i] != nil {
+				findings = append(findings, *perFile[i])
+			}
 		}
 	}
 
@@ -457,14 +503,32 @@ func matchesExtensions(normPath string, exts []string) bool {
 	return false
 }
 
+var (
+	codeGenMarker   = []byte("Code generated")
+	doNotEditMarker = []byte("DO NOT EDIT")
+)
+
 func isGeneratedHeader(data []byte) bool {
 	limit := len(data)
 	if limit > 1024 {
 		limit = 1024
 	}
-	head := string(data[:limit])
-	for _, line := range strings.Split(head, "\n") {
-		if strings.Contains(line, "Code generated") && strings.Contains(line, "DO NOT EDIT") {
+	head := data[:limit]
+	if !bytes.Contains(head, doNotEditMarker) || !bytes.Contains(head, codeGenMarker) {
+		return false
+	}
+	rem := head
+	for len(rem) > 0 {
+		nl := bytes.IndexByte(rem, '\n')
+		var line []byte
+		if nl < 0 {
+			line = rem
+			rem = nil
+		} else {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		}
+		if bytes.Contains(line, codeGenMarker) && bytes.Contains(line, doNotEditMarker) {
 			return true
 		}
 	}

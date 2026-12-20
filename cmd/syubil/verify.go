@@ -17,6 +17,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/config"
 	"github.com/NullPunktsystems/syubil/pkg/elfcheck"
 	"github.com/NullPunktsystems/syubil/pkg/extgate"
+	"github.com/NullPunktsystems/syubil/pkg/fastparse"
 	"github.com/NullPunktsystems/syubil/pkg/fuzzgen"
 	"github.com/NullPunktsystems/syubil/pkg/gitguard"
 	"github.com/NullPunktsystems/syubil/pkg/lineguard"
@@ -114,6 +115,18 @@ func runVerify(args []string) int {
 	}
 
 	if mode != "pre-commit" {
+		// Pre-discover Go packages once when needed by verify stages so in-process
+		// static-check avoids redundant walks and subprocess startup overhead.
+		var sharedWS *fastparse.ParsedWorkspace
+		if discovered, derr := fastparse.DiscoverPackages(absDir, fastparse.Options{
+			IncludeTests: cfg.IncludeTests,
+			ExcludeGlobs: cfg.Exclude,
+		}); derr == nil {
+			sharedWS = &fastparse.ParsedWorkspace{
+				RootDir:    absDir,
+				Discovered: discovered,
+			}
+		}
 		jobs = append(jobs,
 			stepJob{
 				name: "archcheck",
@@ -121,7 +134,7 @@ func runVerify(args []string) int {
 			},
 			stepJob{
 				name: "static-check",
-				fn:   func() verifyStepResult { return runVerifyStaticCheck(absDir, *configPath) },
+				fn:   func() verifyStepResult { return runVerifyStaticCheck(absDir, *configPath, sharedWS) },
 			},
 			stepJob{
 				name: "go-test",
@@ -374,40 +387,55 @@ func runVerifyArchCheck(dir string, cfg *config.Config) verifyStepResult {
 	}
 }
 
-func runVerifyStaticCheck(dir, configPath string) verifyStepResult {
+func runVerifyStaticCheck(dir, configPath string, sharedWS *fastparse.ParsedWorkspace) verifyStepResult {
 	start := time.Now()
-	// Run `go vet ./...` as a fast, deterministic static baseline alongside syubil check.
-	cmd := exec.Command("go", "vet", "./...")
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	// Run `go vet ./...` and in-process `executeCheckInDir` concurrently so
+	// verify avoids subprocess startup and sequential waiting.
+	var (
+		vetOut []byte
+		vetErr error
+		chkRep *report.Report
+		chkCfg *config.Config
+		chkErr error
+		wg     sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		cmd := exec.Command("go", "vet", "./...")
+		cmd.Dir = dir
+		vetOut, vetErr = cmd.CombinedOutput()
+	}()
+	go func() {
+		defer wg.Done()
+		cf := checkFlags{configPath: configPath}
+		chkRep, chkCfg, _, chkErr = executeCheckInDir(dir, []string{"./..."}, cf, sharedWS)
+	}()
+	wg.Wait()
+
+	if vetErr != nil {
 		return verifyStepResult{
 			Name:       "static-check",
 			Status:     "FAIL",
 			DurationMs: msSince(start),
 			Summary:    "go vet failed",
-			Details:    strings.TrimSpace(string(out)),
+			Details:    strings.TrimSpace(string(vetOut)),
 		}
 	}
-	// Also run syubil check in-process via current executable or direct helper?
-	// Running check via self-exec avoids global os.Chdir races during parallel verify steps!
-	if exe, exeErr := os.Executable(); exeErr == nil && strings.Contains(filepath.Base(exe), "syubil") && !strings.HasSuffix(exe, ".test") {
-		chkArgs := []string{"check", "--summary"}
-		if strings.TrimSpace(configPath) != "" {
-			chkArgs = append(chkArgs, "--config", configPath)
+	if chkErr != nil {
+		return verifyStepResult{
+			Name:       "static-check",
+			Status:     "FAIL",
+			DurationMs: msSince(start),
+			Summary:    "syubil check failed: " + chkErr.Error(),
 		}
-		chkArgs = append(chkArgs, "./...")
-		chkCmd := exec.Command(exe, chkArgs...)
-		chkCmd.Dir = dir
-		chkOut, chkErr := chkCmd.CombinedOutput()
-		if chkErr != nil {
-			return verifyStepResult{
-				Name:       "static-check",
-				Status:     "FAIL",
-				DurationMs: msSince(start),
-				Summary:    "syubil check reported findings",
-				Details:    strings.TrimSpace(string(chkOut)),
-			}
+	}
+	if chkRep != nil && chkCfg != nil && shouldFailCheck(chkRep, chkCfg.FailOn) {
+		return verifyStepResult{
+			Name:       "static-check",
+			Status:     "FAIL",
+			DurationMs: msSince(start),
+			Summary:    fmt.Sprintf("syubil check reported %d error(s), %d warning(s)", chkRep.Summary.Failed, chkRep.Summary.Warnings),
 		}
 	}
 	return verifyStepResult{
@@ -415,6 +443,20 @@ func runVerifyStaticCheck(dir, configPath string) verifyStepResult {
 		Status:     "PASS",
 		DurationMs: msSince(start),
 		Summary:    "go vet + syubil check clean",
+	}
+}
+
+func shouldFailCheck(rep *report.Report, failOn string) bool {
+	if rep == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(failOn)) {
+	case "warning", "warn":
+		return rep.Summary.Failed > 0 || rep.Summary.Warnings > 0
+	case "none", "never":
+		return false
+	default:
+		return rep.Summary.Failed > 0
 	}
 }
 

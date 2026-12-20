@@ -243,19 +243,6 @@ var (
 		[]byte("BEGIN OPENSSH PRIVATE KEY"),
 		[]byte("Bearer "),
 	}
-
-	secretFoldKeywords = [][]byte{
-		[]byte("password"),
-		[]byte("passwd"),
-		[]byte("secret"),
-		[]byte("apikey"),
-		[]byte("api_key"),
-		[]byte("private_key"),
-		[]byte("privatekey"),
-		[]byte("access_token"),
-		[]byte("auth_token"),
-		[]byte("client_secret"),
-	}
 )
 
 func scanSourceMarkers(src []byte) ImportFlags {
@@ -323,46 +310,54 @@ func hasSecretMarker(src []byte) bool {
 			return true
 		}
 	}
-	for _, kw := range secretFoldKeywords {
-		if containsASCIIFold(src, kw) {
-			return true
+	return hasSecretFoldKeyword(src)
+}
+
+// hasSecretFoldKeyword checks all secretFoldKeywords in a single linear pass
+// over src with zero heap allocations.
+func hasSecretFoldKeyword(src []byte) bool {
+	n := len(src)
+	for i := 0; i < n; i++ {
+		switch src[i] {
+		case 'p', 'P':
+			if matchFoldPrefix(src[i:], "passw") && (matchFoldPrefix(src[i:], "password") || matchFoldPrefix(src[i:], "passwd")) {
+				return true
+			}
+			if matchFoldPrefix(src[i:], "private") && (matchFoldPrefix(src[i:], "private_key") || matchFoldPrefix(src[i:], "privatekey")) {
+				return true
+			}
+		case 's', 'S':
+			if matchFoldPrefix(src[i:], "secret") {
+				return true
+			}
+		case 'a', 'A':
+			if matchFoldPrefix(src[i:], "api") && (matchFoldPrefix(src[i:], "apikey") || matchFoldPrefix(src[i:], "api_key")) {
+				return true
+			}
+			if matchFoldPrefix(src[i:], "access_token") || matchFoldPrefix(src[i:], "auth_token") {
+				return true
+			}
+		case 'c', 'C':
+			if matchFoldPrefix(src[i:], "client_secret") {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// containsASCIIFold checks whether haystack contains lowercase ASCII needle
-// case-insensitively with zero heap allocations.
-func containsASCIIFold(haystack, needle []byte) bool {
-	nLen := len(needle)
-	if nLen == 0 || len(haystack) < nLen {
+func matchFoldPrefix(haystack []byte, lowerNeedle string) bool {
+	if len(haystack) < len(lowerNeedle) {
 		return false
 	}
-	firstLower := needle[0]
-	firstUpper := firstLower
-	if firstLower >= 'a' && firstLower <= 'z' {
-		firstUpper = firstLower - ('a' - 'A')
-	}
-	limit := len(haystack) - nLen
-	for i := 0; i <= limit; i++ {
-		b := haystack[i]
-		if b != firstLower && b != firstUpper {
-			continue
+	for j := 0; j < len(lowerNeedle); j++ {
+		hb := haystack[j]
+		if hb >= 'A' && hb <= 'Z' {
+			hb += 'a' - 'A'
 		}
-		match := true
-		for j := 1; j < nLen; j++ {
-			hb := haystack[i+j]
-			if hb >= 'A' && hb <= 'Z' {
-				hb += 'a' - 'A'
-			}
-			if hb != needle[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
+		if hb != lowerNeedle[j] {
+			return false
 		}
 	}
-	return false
+	return true
 }

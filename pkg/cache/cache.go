@@ -20,7 +20,7 @@ import (
 
 // CacheVersion is mixed into every cache key so schema upgrades invalidate
 // older entries automatically.
-const CacheVersion = "syubil-cache-v1"
+const CacheVersion = "syubil-cache-v2"
 
 // Stats reports cache hit, miss, and write counters.
 type Stats struct {

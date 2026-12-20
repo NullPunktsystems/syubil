@@ -35,16 +35,19 @@ type CachedFinding struct {
 	Witness  string
 }
 
-// PackageResult holds the cached verification outcome and file stamps for a
-// single Go package.
+// PackageResult holds the cached verification outcome, file stamps, and
+// package-level import dependency metadata for a single Go package.
 type PackageResult struct {
-	PkgKey          string
-	ConfigHash      string
-	UpdatedUnixNano int64
-	Functions       int32
-	Findings        []CachedFinding
-	Payload         []byte
-	Files           []FileStamp
+	PkgKey           string
+	ConfigHash       string
+	ImportPath       string
+	Imports          []string
+	DirMtimeUnixNano int64
+	UpdatedUnixNano  int64
+	Functions        int32
+	Findings         []CachedFinding
+	Payload          []byte
+	Files            []FileStamp
 }
 
 // PackageProbe describes a package to validate against the binary index.
@@ -135,11 +138,21 @@ func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash 
 	copy(cachedFiles, entry.Files)
 	s.mu.RUnlock()
 
-	sortedRel := make([]string, len(relFiles))
+	sortedRel := relFiles
+	needCopy := false
 	for i, rf := range relFiles {
-		sortedRel[i] = filepath.ToSlash(rf)
+		if filepath.Separator != '/' || (i > 0 && relFiles[i-1] > rf) {
+			needCopy = true
+			break
+		}
 	}
-	sort.Strings(sortedRel)
+	if needCopy {
+		sortedRel = make([]string, len(relFiles))
+		for i, rf := range relFiles {
+			sortedRel[i] = filepath.ToSlash(rf)
+		}
+		sort.Strings(sortedRel)
+	}
 
 	// Quick filename list check before touching the filesystem.
 	for i, rel := range sortedRel {
@@ -151,7 +164,7 @@ func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash 
 
 	// Tier 1: Stat fast-path.
 	var mtimeChanged []int
-	newMtimes := make([]int64, len(sortedRel))
+	var newMtimes []int64
 	for i, rel := range sortedRel {
 		full := rel
 		if !filepath.IsAbs(full) && dir != "" {
@@ -169,8 +182,11 @@ func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash 
 			return LookupHit{}
 		}
 		mt := info.ModTime().UnixNano()
-		newMtimes[i] = mt
 		if mt != cachedFiles[i].MtimeUnixNano {
+			if newMtimes == nil {
+				newMtimes = make([]int64, len(sortedRel))
+			}
+			newMtimes[i] = mt
 			mtimeChanged = append(mtimeChanged, i)
 		}
 	}
@@ -292,15 +308,136 @@ func (s *Store) PutPackage(res *PackageResult) {
 	s.writes.Add(1)
 }
 
+// InvalidateAffected removes cached entries for changedImportPaths and all
+// packages that transitively import them, returning the invalidated PkgKeys.
+// Editing one package only invalidates that package + its reverse importers.
+func (s *Store) InvalidateAffected(changedImportPaths []string) []string {
+	if !s.Enabled() || len(changedImportPaths) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	revDeps := make(map[string][]string, len(s.pkgs))
+	impToKey := make(map[string]string, len(s.pkgs))
+	for k, pkg := range s.pkgs {
+		if pkg == nil || pkg.ImportPath == "" {
+			continue
+		}
+		impToKey[pkg.ImportPath] = k
+		for _, imp := range pkg.Imports {
+			revDeps[imp] = append(revDeps[imp], pkg.ImportPath)
+		}
+	}
+
+	visited := make(map[string]bool, len(changedImportPaths))
+	queue := make([]string, 0, len(changedImportPaths))
+	for _, imp := range changedImportPaths {
+		if imp != "" && !visited[imp] {
+			visited[imp] = true
+			queue = append(queue, imp)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, parent := range revDeps[cur] {
+			if !visited[parent] {
+				visited[parent] = true
+				queue = append(queue, parent)
+			}
+		}
+	}
+
+	var invalidated []string
+	for imp := range visited {
+		if k, ok := impToKey[imp]; ok {
+			delete(s.pkgs, k)
+			invalidated = append(invalidated, k)
+			s.dirty = true
+		}
+	}
+	sort.Strings(invalidated)
+	return invalidated
+}
+
+// ExpandInvalidatedHits invalidates any cache hits in hits whose transitive
+// import dependencies missed in the same lookup batch. Returns the number of
+// hits invalidated due to upstream package changes.
+func (s *Store) ExpandInvalidatedHits(probes []PackageProbe, hits []LookupHit) int {
+	if !s.Enabled() || len(probes) == 0 || len(probes) != len(hits) {
+		return 0
+	}
+	s.mu.RLock()
+	revDeps := make(map[string][]string, len(s.pkgs))
+	keyToImp := make(map[string]string, len(s.pkgs))
+	for k, pkg := range s.pkgs {
+		if pkg == nil || pkg.ImportPath == "" {
+			continue
+		}
+		keyToImp[k] = pkg.ImportPath
+		for _, imp := range pkg.Imports {
+			revDeps[imp] = append(revDeps[imp], pkg.ImportPath)
+		}
+	}
+	s.mu.RUnlock()
+
+	var changed []string
+	for i, h := range hits {
+		if !h.Hit {
+			if imp := keyToImp[probes[i].PkgKey]; imp != "" {
+				changed = append(changed, imp)
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return 0
+	}
+
+	dirtyImp := make(map[string]bool, len(changed)*2)
+	queue := make([]string, 0, len(changed))
+	for _, imp := range changed {
+		if !dirtyImp[imp] {
+			dirtyImp[imp] = true
+			queue = append(queue, imp)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, parent := range revDeps[cur] {
+			if !dirtyImp[parent] {
+				dirtyImp[parent] = true
+				queue = append(queue, parent)
+			}
+		}
+	}
+
+	demoted := 0
+	for i := range hits {
+		if hits[i].Hit && hits[i].Result != nil && dirtyImp[hits[i].Result.ImportPath] {
+			hits[i] = LookupHit{}
+			demoted++
+		}
+	}
+	return demoted
+}
+
 func clonePackageResult(src *PackageResult) *PackageResult {
 	if src == nil {
 		return nil
 	}
 	cp := &PackageResult{
-		PkgKey:          src.PkgKey,
-		ConfigHash:      src.ConfigHash,
-		UpdatedUnixNano: src.UpdatedUnixNano,
-		Functions:       src.Functions,
+		PkgKey:           src.PkgKey,
+		ConfigHash:       src.ConfigHash,
+		ImportPath:       src.ImportPath,
+		DirMtimeUnixNano: src.DirMtimeUnixNano,
+		UpdatedUnixNano:  src.UpdatedUnixNano,
+		Functions:        src.Functions,
+	}
+	if len(src.Imports) > 0 {
+		cp.Imports = make([]string, len(src.Imports))
+		copy(cp.Imports, src.Imports)
 	}
 	if len(src.Files) > 0 {
 		cp.Files = make([]FileStamp, len(src.Files))

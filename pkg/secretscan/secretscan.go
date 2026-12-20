@@ -12,8 +12,10 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/NullPunktsystems/syubil/pkg/report"
@@ -139,11 +141,106 @@ func BuiltinRules() []CustomRule {
 	}
 }
 
+var (
+	ignoreDirectiveBytes = []byte(ignoreDirective)
+
+	builtinCompiledOnce sync.Once
+	builtinCompiled     []compiledRule
+)
+
+func getBuiltinCompiled() []compiledRule {
+	builtinCompiledOnce.Do(func() {
+		raw := BuiltinRules()
+		builtinCompiled = make([]compiledRule, 0, len(raw))
+		for _, r := range raw {
+			re := regexp.MustCompile(r.Pattern)
+			builtinCompiled = append(builtinCompiled, compiledRule{
+				id:          r.ID,
+				description: r.Description,
+				severity:    r.Severity,
+				re:          re,
+				prefilter:   builtinPrefilter(r.ID),
+			})
+		}
+	})
+	return builtinCompiled
+}
+
+func builtinPrefilter(id string) func([]byte) bool {
+	switch id {
+	case "pem-private-key":
+		tok := []byte("PRIVATE KEY-----")
+		return func(b []byte) bool { return bytes.Contains(b, tok) }
+	case "aws-access-key":
+		t1, t2 := []byte("AKIA"), []byte("ASIA")
+		return func(b []byte) bool { return bytes.Contains(b, t1) || bytes.Contains(b, t2) }
+	case "github-token":
+		tokens := [][]byte{
+			[]byte("ghp_"), []byte("gho_"), []byte("ghu_"),
+			[]byte("ghs_"), []byte("ghr_"), []byte("github_pat_"),
+		}
+		return func(b []byte) bool {
+			for _, t := range tokens {
+				if bytes.Contains(b, t) {
+					return true
+				}
+			}
+			return false
+		}
+	case "bearer-token":
+		return func(b []byte) bool { return containsASCIIFold(b, "bearer") }
+	case "jwt-token":
+		tok := []byte("eyJ")
+		return func(b []byte) bool { return bytes.Contains(b, tok) }
+	case "hex-private-key-64b":
+		return func(b []byte) bool {
+			if bytes.IndexByte(b, '=') < 0 && bytes.IndexByte(b, ':') < 0 {
+				return false
+			}
+			return containsASCIIFold(b, "key") || containsASCIIFold(b, "priv") || containsASCIIFold(b, "seed")
+		}
+	default:
+		return nil
+	}
+}
+
+func containsASCIIFold(haystack []byte, lowerNeedle string) bool {
+	nLen := len(lowerNeedle)
+	if nLen == 0 || len(haystack) < nLen {
+		return false
+	}
+	fLo := lowerNeedle[0]
+	fHi := fLo - ('a' - 'A')
+	limit := len(haystack) - nLen
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c != fLo && c != fHi {
+			continue
+		}
+		match := true
+		for j := 1; j < nLen; j++ {
+			hb := haystack[i+j]
+			if hb >= 'A' && hb <= 'Z' {
+				hb += 'a' - 'A'
+			}
+			if hb != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 type compiledRule struct {
 	id          string
 	description string
 	severity    report.Severity
 	re          *regexp.Regexp
+	prefilter   func([]byte) bool
 }
 
 // Scanner holds precompiled secret detection rules for fast multi-file scanning.
@@ -163,14 +260,16 @@ func NewScanner(cfg Config) (*Scanner, error) {
 		disabled[strings.TrimSpace(id)] = true
 	}
 
-	var rawRules []CustomRule
+	compiled := make([]compiledRule, 0, 8+len(cfg.CustomRules))
 	if !cfg.DisableBuiltins {
-		rawRules = append(rawRules, BuiltinRules()...)
+		for _, r := range getBuiltinCompiled() {
+			if !disabled[r.id] {
+				compiled = append(compiled, r)
+			}
+		}
 	}
-	rawRules = append(rawRules, cfg.CustomRules...)
 
-	compiled := make([]compiledRule, 0, len(rawRules))
-	for _, r := range rawRules {
+	for _, r := range cfg.CustomRules {
 		id := strings.TrimSpace(r.ID)
 		if id == "" {
 			return nil, fmt.Errorf("secretscan: custom rule missing id")
@@ -248,20 +347,52 @@ func (s *Scanner) ScanBytes(relPath string, data []byte) []report.Finding {
 		return nil
 	}
 
+	if len(s.rules) == 0 || len(data) == 0 {
+		return nil
+	}
+
+	// File-level byte prefilter: narrow active rules in ~200 ns before line scanning.
+	var activeBuf [16]compiledRule
+	active := activeBuf[:0]
+	for _, r := range s.rules {
+		if r.prefilter == nil || r.prefilter(data) {
+			active = append(active, r)
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+
 	var findings []report.Finding
-	lines := strings.Split(string(data), "\n")
-	for idx, rawLine := range lines {
-		lineNum := idx + 1
-		line := strings.TrimRight(rawLine, "\r")
-		if line == "" || strings.Contains(line, ignoreDirective) {
+	rem := data
+	lineNum := 0
+	for len(rem) > 0 {
+		lineNum++
+		nl := bytes.IndexByte(rem, '\n')
+		var line []byte
+		if nl < 0 {
+			line = rem
+			rem = nil
+		} else {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 || bytes.Contains(line, ignoreDirectiveBytes) {
 			continue
 		}
-		for _, r := range s.rules {
-			loc := r.re.FindStringIndex(line)
+		for _, r := range active {
+			if r.prefilter != nil && !r.prefilter(line) {
+				continue
+			}
+			loc := r.re.FindIndex(line)
 			if loc == nil {
 				continue
 			}
-			matched := line[loc[0]:loc[1]]
+			lineStr := string(line)
+			matched := lineStr[loc[0]:loc[1]]
 			status := report.StatusFailed
 			if r.severity == report.SeverityWarning {
 				status = report.StatusWarning
@@ -278,7 +409,7 @@ func (s *Scanner) ScanBytes(relPath string, data []byte) []report.Finding {
 				EndCol:     loc[1] + 1,
 				Message:    fmt.Sprintf("potential secret detected (%s): %s", r.id, r.description),
 				Suggestion: "Remove hardcoded secrets, rotate exposed credentials, and load values from environment variables or a secret manager.",
-				Snippet:    redactLine(line, loc[0], loc[1], matched),
+				Snippet:    redactLine(lineStr, loc[0], loc[1], matched),
 			})
 		}
 	}
@@ -368,11 +499,11 @@ func AnalyzeFiles(root string, files []string, opts Options) ([]report.Finding, 
 }
 
 func scanFileList(absRoot string, files []string, sc *Scanner) ([]report.Finding, error) {
-	if sc == nil {
+	if sc == nil || len(files) == 0 {
 		return nil, nil
 	}
-	var findings []report.Finding
-	for _, f := range files {
+
+	scanOne := func(f string) ([]report.Finding, error) {
 		fullPath := f
 		relPath := f
 		if filepath.IsAbs(f) {
@@ -384,26 +515,71 @@ func scanFileList(absRoot string, files []string, sc *Scanner) ([]report.Finding
 		}
 		normRel := normalizeRelPath(relPath)
 		if matchesAnyPattern(normRel, sc.cfg.AllowlistPaths) {
-			continue
+			return nil, nil
 		}
 		info, err := os.Stat(fullPath)
 		if err != nil {
 			if os.IsNotExist(err) {
-				continue
+				return nil, nil
 			}
 			return nil, fmt.Errorf("secretscan: stat %q: %w", fullPath, err)
 		}
 		if info.IsDir() {
-			continue
+			return nil, nil
 		}
 		if sc.cfg.MaxFileSizeBytes > 0 && info.Size() > sc.cfg.MaxFileSizeBytes {
-			continue
+			return nil, nil
 		}
 		data, err := os.ReadFile(fullPath)
 		if err != nil {
 			return nil, fmt.Errorf("secretscan: read %q: %w", fullPath, err)
 		}
-		findings = append(findings, sc.ScanBytes(normRel, data)...)
+		return sc.ScanBytes(normRel, data), nil
+	}
+
+	var findings []report.Finding
+	if len(files) < 8 {
+		for _, f := range files {
+			fs, err := scanOne(f)
+			if err != nil {
+				return nil, err
+			}
+			findings = append(findings, fs...)
+		}
+	} else {
+		workers := runtime.NumCPU()
+		if workers > len(files) {
+			workers = len(files)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		perFile := make([][]report.Finding, len(files))
+		errs := make([]error, len(files))
+		jobs := make(chan int, len(files))
+		for i := range files {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					perFile[idx], errs[idx] = scanOne(files[idx])
+				}
+			}()
+		}
+		wg.Wait()
+		for i := range files {
+			if errs[i] != nil {
+				return nil, errs[i]
+			}
+			if len(perFile[i]) > 0 {
+				findings = append(findings, perFile[i]...)
+			}
+		}
 	}
 
 	sort.Slice(findings, func(i, j int) bool {
