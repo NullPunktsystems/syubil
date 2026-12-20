@@ -77,16 +77,48 @@ type Hazard struct {
 	Snippet    string          `json:"snippet,omitempty"`
 }
 
-// FuncSummary holds inferred contracts and hazards for a single Go function.
+// Interval represents an inferred closed numeric bound [Min, Max].
+type Interval struct {
+	Min    float64 `json:"min"`
+	Max    float64 `json:"max"`
+	HasMin bool    `json:"has_min"`
+	HasMax bool    `json:"has_max"`
+}
+
+// LenRel expresses an inferred slice-length relationship on a function return value.
+// When ParamIndex >= 0 and Op == "==", len(ret[RetIndex]) == len(param[ParamIndex]).
+// When ParamIndex < 0 and Op == ">=", len(ret[RetIndex]) >= Const.
+type LenRel struct {
+	RetIndex   int    `json:"ret_index"`
+	ParamIndex int    `json:"param_index"`
+	Op         string `json:"op"`
+	Const      int    `json:"const,omitempty"`
+}
+
+// FuncSummary holds inferred contracts, interprocedural call-graph facts, and
+// hazards for a single Go function.
 type FuncSummary struct {
-	Package           string              `json:"package"`
-	Function          string              `json:"function"`
-	RecvType          string              `json:"recv_type,omitempty"`
-	File              string              `json:"file"`
-	Line              int                 `json:"line"`
-	ExistingContracts []string            `json:"existing_contracts,omitempty"`
-	Candidates        []CandidateContract `json:"candidates,omitempty"`
-	Hazards           []Hazard            `json:"hazards,omitempty"`
+	Key                   string              `json:"key,omitempty"`
+	Package               string              `json:"package"`
+	Function              string              `json:"function"`
+	RecvType              string              `json:"recv_type,omitempty"`
+	File                  string              `json:"file"`
+	Line                  int                 `json:"line"`
+	ExistingContracts     []string            `json:"existing_contracts,omitempty"`
+	Candidates            []CandidateContract `json:"candidates,omitempty"`
+	Hazards               []Hazard            `json:"hazards,omitempty"`
+	NonNilReturns         []int               `json:"non_nil_returns,omitempty"`
+	NilOnError            bool                `json:"nil_on_error,omitempty"`
+	MayReturnNilOnNilErr  bool                `json:"may_return_nil_on_nil_err,omitempty"`
+	FiniteReturns         []int               `json:"finite_returns,omitempty"`
+	ReturnBounds          map[int]Interval    `json:"return_bounds,omitempty"`
+	RequiresNonNilParams  []int               `json:"requires_non_nil_params,omitempty"`
+	RequiresNonZeroParams []int               `json:"requires_non_zero_params,omitempty"`
+	SliceLenRelations     []LenRel            `json:"slice_len_relations,omitempty"`
+	MayPanic              bool                `json:"may_panic,omitempty"`
+	// Call-chain provenance maps param index -> chain of callee keys (e.g. ["pkg.B", "pkg.C"]).
+	NonNilParamChains  map[int][]string `json:"-"`
+	NonZeroParamChains map[int][]string `json:"-"`
 }
 
 // Result aggregates inferred contracts and detected hazards across all scanned files.

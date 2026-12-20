@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"math"
 
 	"github.com/NullPunktsystems/syubil/pkg/domain"
 	"github.com/NullPunktsystems/syubil/pkg/smt"
@@ -443,6 +442,12 @@ func (a *funcAnalyzer) walkForStmt(st *domain.State, fs *ast.ForStmt) *domain.St
 		a.linearFacts = killSMTVar(a.linearFacts, name)
 	}
 
+	// Bounded symbolic unrolling (up to 4 iterations + inclusive len boundary)
+	// catches concrete early-iteration bugs and proves exact small loops.
+	if exitSt, exactDone := a.tryUnrollForLoop(cur, fs); exactDone {
+		return exitSt
+	}
+
 	// Fast path for canonical counted loops where no outer state is mutated
 	// in the loop body and there is no break exiting early:
 	//   for i := 0; i < len(s); i++
@@ -509,56 +514,6 @@ func (a *funcAnalyzer) walkForStmt(st *domain.State, fs *ast.ForStmt) *domain.St
 	return loopSt
 }
 
-func (a *funcAnalyzer) tryCountedForLoop(entry *domain.State, fs *ast.ForStmt) (bodySt, exitSt *domain.State, ok bool) {
-	inc, isInc := fs.Post.(*ast.IncDecStmt)
-	if !isInc {
-		return nil, nil, false
-	}
-	varIdent, isId := inc.X.(*ast.Ident)
-	if !isId {
-		return nil, nil, false
-	}
-	varName := varIdent.Name
-
-	// Only take the fast path if the loop body does not mutate the loop counter
-	// or any outer tracked variable.
-	bodyMut := collectMutatedVars(fs.Body)
-	if bodyMut[varName] {
-		return nil, nil, false
-	}
-	for name := range bodyMut {
-		if _, ok := entry.Floats[name]; ok {
-			return nil, nil, false
-		}
-		if _, ok := entry.Ints[name]; ok {
-			return nil, nil, false
-		}
-		if _, ok := entry.Nulls[name]; ok {
-			return nil, nil, false
-		}
-	}
-
-	initVal := entry.GetInt(varName)
-
-	widened := entry.Clone()
-	if inc.Tok == token.INC {
-		// Variable starts at initVal.Min and monotonically increases.
-		widened.SetInt(varName, domain.IntRange(initVal.Min, math.MaxInt64))
-		widened.Rels.Kill(varName)
-		if initVal.Min >= 0 {
-			widened.Rels.AddLE("0", varName)
-		}
-	} else {
-		// Variable starts at initVal.Max and monotonically decreases.
-		widened.SetInt(varName, domain.IntRange(math.MinInt64, initVal.Max))
-		widened.Rels.Kill(varName)
-	}
-
-	bodySt = a.refineGoCond(widened.Clone(), fs.Cond, true)
-	exitSt = a.refineGoCond(widened.Clone(), fs.Cond, false)
-	return bodySt, exitSt, true
-}
-
 func (a *funcAnalyzer) walkRangeStmt(st *domain.State, rs *ast.RangeStmt) *domain.State {
 	a.evalExpr(st, rs.X)
 	baseSym := a.exprSym(rs.X)
@@ -568,6 +523,9 @@ func (a *funcAnalyzer) walkRangeStmt(st *domain.State, rs *ast.RangeStmt) *domai
 	for name := range mutated {
 		a.linearFacts = killSMTVar(a.linearFacts, name)
 	}
+
+	// Bounded unrolling of first 2 range iterations (i=0, i=1) with concrete witnesses.
+	a.unrollRangeLoop(st, rs, baseSym, lenSym)
 
 	loopSt := st.Clone()
 	converged := false

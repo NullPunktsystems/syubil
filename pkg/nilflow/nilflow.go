@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
 
@@ -146,14 +147,53 @@ func CheckFiles(fset *token.FileSet, pkgName string, files []*ast.File, opts Opt
 	}
 	pkgInfo := collectPkgInfo(files)
 	var out []report.Finding
+	var nonTestFiles []*ast.File
 	for _, f := range files {
 		filePos := fset.Position(f.Pos())
 		if strings.HasSuffix(filePos.Filename, "_test.go") {
 			continue
 		}
+		nonTestFiles = append(nonTestFiles, f)
 		imports := buildImportMap(f)
 		out = append(out, checkFileNilFlow(fset, pkgName, f, imports, pkgInfo)...)
 	}
+
+	// Wire zero-annotation bottom-up interprocedural nil summaries into SYUBIL033.
+	if len(nonTestFiles) > 0 {
+		table := infer.InferPackageSummaries(fset, pkgName, nonTestFiles)
+		seenLine := make(map[string]bool, len(out))
+		for _, f := range out {
+			seenLine[fmt.Sprintf("%s:%d", f.File, f.Line)] = true
+		}
+		for _, h := range infer.CheckCallGraphHazards(fset, pkgName, nonTestFiles, table) {
+			if h.Kind != infer.HazardNilDeref {
+				continue
+			}
+			key := fmt.Sprintf("%s:%d", h.File, h.Line)
+			if seenLine[key] {
+				continue
+			}
+			seenLine[key] = true
+			st := report.StatusFailed
+			if h.Severity == report.SeverityWarning {
+				st = report.StatusWarning
+			}
+			out = append(out, report.Finding{
+				RuleID:     RuleNilFlow,
+				Kind:       "nilflow_inferred_nil_deref",
+				Status:     st,
+				Severity:   h.Severity,
+				Package:    h.Package,
+				Function:   h.Function,
+				File:       h.File,
+				Line:       h.Line,
+				Col:        h.Col,
+				Message:    h.Message,
+				Suggestion: h.Suggestion,
+			})
+		}
+	}
+
 	sortFindings(out)
 	return out
 }
