@@ -513,4 +513,92 @@ import "github.com/acme/ui/facade"`,
 }`,
 		MinimalFix: "Guard channel closes with sync.Once or an atomic/locked boolean, check the closed flag in operational methods, reset all mutable fields in Reset(), and initialize map fields in constructors or lazily.",
 	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL036",
+		Title:           "Deviant-Behavior Statistical Outlier",
+		Category:        "correctness",
+		DefaultSeverity: "warning",
+		CWE:             "CWE-754",
+		Summary:         "Mines implicit codebase invariants across methods and call sites (lock protection of struct fields, error and nil return checks, paired method calls, and precondition guards) and flags low-frequency outliers.",
+		RootCause:       "When a codebase consistently locks a struct field, checks a function's error or pointer return, pairs two lifecycle methods, or guards an argument in >= 80% of sites, an isolated unguarded or unchecked outlier almost always indicates a forgotten lock, missed error check, or race condition.",
+		ProofTrace:      "Statistical belief miner (`pkg/deviance`) aggregated access and call-site observations across packages, established high-confidence beliefs (>= min_samples and >= min_confidence), and flagged deviating outlier sites.",
+		BadExample: `func (c *Cache) BuggyPeek(k string) int {
+	return c.items[k] // unlocked outlier: 4/5 other methods lock c.mu
+}`,
+		GoodExample: `func (c *Cache) Peek(k string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.items[k]
+}`,
+		MinimalFix: "Align the outlier site with the established lock, error-check, nil-check, pairing, or guard invariant, or add the symbol to `[deviance].ignore_symbols` if intentionally exempt.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL037",
+		Title:           "Logic, Symmetry, Copy-Paste, or Enum Exhaustiveness Defect",
+		Category:        "correctness",
+		DefaultSeverity: "error",
+		CWE:             "CWE-570",
+		Summary:         "Flags structural logic defects requiring zero domain knowledge: identical if/else branches, duplicate conditions/switch cases, self-comparisons and self-assignments, contradictory boolean expressions, copy-paste symmetry typos, impossible range checks, non-exhaustive iota enum switches, lost value-receiver mutations, and dead struct fields.",
+		RootCause:       "Copy-paste edits, inverted operators, missing enum switch arms, and accidental value receivers silently compile in Go while producing unreachable code, lost state mutations, or corrupted comparisons at runtime.",
+		ProofTrace:      "Structural logic prover (`pkg/logiccheck`) compared canonical AST forms across conditional branches, boolean operands, numeric interval bounds, typed iota enum declarations, receiver mutability, and unexported struct field read/write sets.",
+		BadExample: `func eq(a, b Point) bool {
+	return a.X == b.X && a.Y == b.X // copy-paste typo: compares a.Y with b.X
+}`,
+		GoodExample: `func eq(a, b Point) bool {
+	return a.X == b.X && a.Y == b.Y
+}`,
+		MinimalFix: "Correct the duplicated or inverted condition, handle all enum variants (or add a default case), switch mutating methods to pointer receivers, and remove dead struct fields.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL038",
+		Title:           "Universal Typestate or Resource Protocol Violation",
+		Category:        "safety",
+		DefaultSeverity: "error",
+		CWE:             "CWE-404",
+		Summary:         "Automatically discovers resource and protocol types defining cleanup or paired methods (Close, Release, Free, Stop, Cancel, Shutdown, Unlock, Begin/Commit/Rollback, or custom pairs) and proves path-sensitive resource safety against early-return leaks, double-release, use-after-release, and unbalanced pairs.",
+		RootCause:       "Acquiring a handle or starting a protocol without releasing it on every early return leaks file descriptors, locks, transactions, or memory, while calling release twice or using a handle after release causes panics or silent corruption.",
+		ProofTrace:      "Universal typestate automaton (`pkg/typestate`) discovered resource constructors, cleanup methods, and custom protocol pairs, then tracked per-variable open/closed/deferred/escaped states across control-flow branches.",
+		BadExample: `func load(flag bool) error {
+	h, err := NewHandle()
+	if err != nil {
+		return err
+	}
+	if flag {
+		return nil // leaks h on early return
+	}
+	h.Release()
+	return nil
+}`,
+		GoodExample: `func load(flag bool) error {
+	h, err := NewHandle()
+	if err != nil {
+		return err
+	}
+	defer h.Release()
+	if flag {
+		return nil
+	}
+	return nil
+}`,
+		MinimalFix: "Schedule `defer res.Close()` (or the matching release method) immediately after checking the acquisition error, avoid redundant explicit closes, and never use a resource after releasing it.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL039",
+		Title:           "Subtle Go Semantics or Niche Runtime Pitfall",
+		Category:        "correctness",
+		DefaultSeverity: "error",
+		CWE:             "CWE-704",
+		Summary:         "Detects high-impact Go runtime and stdlib pitfalls: copy into zero-length slice, strings/bytes TrimLeft/TrimRight cutset mistakes, http.Error/Redirect missing return, os.Exit/log.Fatal skipping active defers, misplaced recover(), non-pointer errors.As or json.Unmarshal targets, non-strict sort.Slice comparators, JSON struct tag traps, append backing-array aliasing, busy-spin select loops, nil channel deadlocks, invalid constant regexes, fmt verb count mismatches, and eager defer argument capture.",
+		RootCause:       "These idioms compile cleanly under the Go compiler yet fail silently, panic, deadlock, burn 100% CPU, or leak HTTP responses at runtime.",
+		ProofTrace:      "Go pitfall verifier (`pkg/pitfall`) analyzed slice allocations, defer scopes, HTTP control flow, struct tags, constant regular expressions, format strings, channel initializers, and sort/select AST patterns.",
+		BadExample: `dst := make([]byte, 0, len(src))
+copy(dst, src) // copies 0 bytes because len(dst) == 0`,
+		GoodExample: `dst := make([]byte, len(src))
+copy(dst, src)`,
+		MinimalFix: "Fix the Go semantic trap directly (allocate copy destinations with len(src), use TrimPrefix/TrimSuffix for literal strings, return after http.Error, wrap recover() in a deferred closure, and pass pointers to errors.As/json.Unmarshal).",
+	})
 }
