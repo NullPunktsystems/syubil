@@ -493,4 +493,24 @@ import "github.com/acme/ui/facade"`,
 }`,
 		MinimalFix: "Avoid shadowing `err` with `:=` in nested blocks, use keyed fields for external struct literals, and avoid mutating a slice/map while ranging over it.",
 	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL035",
+		Title:           "Struct Lifecycle or State-Machine Violation",
+		Category:        "correctness",
+		DefaultSeverity: "error",
+		CWE:             "CWE-672",
+		Summary:         "Detects stateful struct lifecycle defects with zero annotations: unguarded double-close channel panics, post-close use-after-close mutations, incomplete Reset() field drift, and uninitialized struct map writes.",
+		RootCause:       "Stateful structs that close channels without sync.Once/atomic/lock guards panic on double-close; methods mutating state after Close corrupt invariants; partial Reset() leaks stale state across pooled objects; uninitialized maps panic on first write.",
+		ProofTrace:      "Lifecycle state-machine verifier (`pkg/lifecycle`) analyzed constructor initializers, Close/Stop/Shutdown/Release guards, Reset() field coverage, and operational method guards.",
+		BadExample: `func (s *Stream) Close() {
+	close(s.ch) // panics if Close() is called twice!
+}`,
+		GoodExample: `func (s *Stream) Close() {
+	s.closeOnce.Do(func() {
+		close(s.ch)
+	})
+}`,
+		MinimalFix: "Guard channel closes with sync.Once or an atomic/locked boolean, check the closed flag in operational methods, reset all mutable fields in Reset(), and initialize map fields in constructors or lazily.",
+	})
 }

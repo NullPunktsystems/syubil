@@ -35,6 +35,7 @@ type checkFlags struct {
 	workers      int
 	failOn       string
 	outPath      string
+	typed        bool
 }
 
 func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
@@ -57,6 +58,7 @@ func bindCheckFlags(fs *flag.FlagSet, cf *checkFlags, forBaseline bool) {
 	fs.BoolVar(&cf.includeTests, "include-tests", false, "include *_test.go files in analysis")
 	fs.IntVar(&cf.workers, "workers", 0, "number of parallel workers (0 = auto)")
 	fs.StringVar(&cf.failOn, "fail-on", "", "exit non-zero on severity: error|warning")
+	fs.BoolVar(&cf.typed, "typed", false, "enable tiered go/types semantic resolution (generics, interfaces, aliases)")
 	if forBaseline {
 		fs.StringVar(&cf.outPath, "out", ".syubil-baseline.json", "output baseline file path ('-' for stdout)")
 	}

@@ -1,6 +1,6 @@
 // Package explain provides Syubil's structured rule documentation, root-cause
 // analysis, mathematical proof-trace descriptions, CWE mappings, and minimal
-// fix examples for all SYUBIL001..SYUBIL034 rules.
+// fix examples for all SYUBIL001..SYUBIL035 rules.
 package explain
 
 import (
@@ -65,7 +65,7 @@ func Count() int {
 	return len(catalog)
 }
 
-// All returns all registered rules sorted by rule ID (SYUBIL001..SYUBIL034).
+// All returns all registered rules sorted by rule ID (SYUBIL001..SYUBIL035).
 func All() []RuleDoc {
 	out := make([]RuleDoc, 0, len(catalog))
 	for _, doc := range catalog {
@@ -115,7 +115,7 @@ func FormatJSON(doc RuleDoc) ([]byte, error) {
 // FormatListTerminal renders a compact catalog index of all Syubil rules.
 func FormatListTerminal() string {
 	var b strings.Builder
-	b.WriteString("Syubil Rule Catalog (SYUBIL001..SYUBIL034)\n")
+	b.WriteString("Syubil Rule Catalog (SYUBIL001..SYUBIL035)\n")
 	b.WriteString(strings.Repeat("-", 72) + "\n")
 	for _, doc := range All() {
 		fmt.Fprintf(&b, "%-10s [%-12s %-7s] %s\n", doc.ID, doc.Category, doc.DefaultSeverity, doc.Title)

@@ -26,6 +26,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/fastparse"
 	"github.com/NullPunktsystems/syubil/pkg/hygiene"
 	"github.com/NullPunktsystems/syubil/pkg/infer"
+	"github.com/NullPunktsystems/syubil/pkg/lifecycle"
 	"github.com/NullPunktsystems/syubil/pkg/lockcheck"
 	"github.com/NullPunktsystems/syubil/pkg/netcheck"
 	"github.com/NullPunktsystems/syubil/pkg/nilflow"
@@ -37,6 +38,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/security"
 	"github.com/NullPunktsystems/syubil/pkg/sqlcheck"
 	"github.com/NullPunktsystems/syubil/pkg/structcheck"
+	"github.com/NullPunktsystems/syubil/pkg/typecheck"
 	"github.com/NullPunktsystems/syubil/pkg/workspace"
 )
 
@@ -53,9 +55,12 @@ type proverBundle struct {
 	sql        sqlcheck.Options
 	net        netcheck.Options
 	cgo        cgocheck.Options
-	errchk     errcheck.Options
-	nilfl      nilflow.Options
-	structchk  structcheck.Options
+	errchk       errcheck.Options
+	nilfl        nilflow.Options
+	structchk    structcheck.Options
+	life         lifecycle.Options
+	typed        bool
+	typeAnalyzer *typecheck.Analyzer
 }
 
 type pkgOutcome struct {
@@ -80,6 +85,7 @@ func buildProverBundle(cfg *config.Config) proverBundle {
 		errchk:    errcheckOptionsFromConfig(cfg),
 		nilfl:     nilflowOptionsFromConfig(cfg),
 		structchk: structcheckOptionsFromConfig(cfg),
+		life:      lifecycleOptionsFromConfig(cfg),
 	}
 }
 
@@ -115,8 +121,15 @@ func executeCheck(paths []string, cf checkFlags) (*report.Report, *config.Config
 		store, _ = cache.Open("")
 	}
 	cfgHash := cfg.ConfigHash()
-	checkCfgHash := "v0.8-check:" + cfgHash
+	checkCfgHash := "v0.9-check:" + cfgHash
+	if cf.typed {
+		checkCfgHash += ":typed"
+	}
 	bundle := buildProverBundle(cfg)
+	bundle.typed = cf.typed
+	if cf.typed {
+		bundle.typeAnalyzer = typecheck.NewAnalyzer()
+	}
 
 	fpOpts := fastparse.Options{
 		IncludeTests: cfg.IncludeTests,
@@ -597,6 +610,35 @@ func runPackageAnalyzers(
 		}
 	}
 
+	// 3b. Zero-annotation interprocedural call-graph summary hazards (pkg/infer).
+	if len(nonTestAST) > 0 {
+		sumTable := infer.InferPackageSummaries(fset, importPath, nonTestAST)
+		for _, h := range infer.CheckCallGraphHazards(fset, importPath, nonTestAST, sumTable) {
+			rel := relToWD(h.File, wd)
+			if cfg.IsExcluded(rel) || !cfg.RuleEnabled(h.RuleID, rel) {
+				continue
+			}
+			sev := mapSeverity(cfg.RuleSeverity(h.RuleID, rel))
+			st := report.StatusWarning
+			if sev == report.SeverityError {
+				st = report.StatusFailed
+			}
+			findings = append(findings, report.Finding{
+				RuleID:     h.RuleID,
+				Kind:       string(h.Kind),
+				Status:     st,
+				Severity:   sev,
+				Package:    importPath,
+				Function:   h.Function,
+				File:       h.File,
+				Line:       h.Line,
+				Col:        h.Col,
+				Message:    h.Message,
+				Suggestion: h.Suggestion,
+			})
+		}
+	}
+
 	if len(allAST) == 0 {
 		return findings
 	}
@@ -635,7 +677,7 @@ func runPackageAnalyzers(
 		addFiltered(racecheck.CheckFiles(fset, importPath, files, bundle.race))
 	}
 
-	// 6. Whole-AST provers (SYUBIL019..SYUBIL023, SYUBIL031, SYUBIL033, SYUBIL034).
+	// 6. Whole-AST provers (SYUBIL019..SYUBIL023, SYUBIL031, SYUBIL033..SYUBIL035).
 	addFiltered(concurrency.CheckFiles(fset, importPath, allAST, bundle.conc))
 	addFiltered(complexity.CheckFiles(fset, importPath, allAST, bundle.comp))
 	addFiltered(hygiene.CheckFiles(fset, importPath, allAST, bundle.hyg))
@@ -643,6 +685,14 @@ func runPackageAnalyzers(
 	addFiltered(errcheck.CheckFiles(fset, importPath, allAST, bundle.errchk))
 	addFiltered(nilflow.CheckFiles(fset, importPath, allAST, bundle.nilfl))
 	addFiltered(structcheck.CheckFiles(fset, importPath, allAST, bundle.structchk))
+	if len(nonTestAST) > 0 {
+		addFiltered(lifecycle.CheckFiles(fset, importPath, nonTestAST, bundle.life))
+	}
+	if bundle.typed && bundle.typeAnalyzer != nil {
+		if tp := bundle.typeAnalyzer.ResolvePackage(importPath, fset, allAST); tp != nil {
+			addFiltered(tp.CheckTypedFindings())
+		}
+	}
 
 	return findings
 }
@@ -783,6 +833,11 @@ func nilflowOptionsFromConfig(cfg *config.Config) nilflow.Options {
 func structcheckOptionsFromConfig(cfg *config.Config) structcheck.Options {
 	en, dis := ruleMapFor(cfg, structcheck.AllRuleIDs())
 	return structcheck.Options{Enabled: en, Disabled: dis}
+}
+
+func lifecycleOptionsFromConfig(cfg *config.Config) lifecycle.Options {
+	en, dis := ruleMapFor(cfg, lifecycle.AllRuleIDs())
+	return lifecycle.Options{Enabled: en, Disabled: dis}
 }
 
 func ruleMapFor(cfg *config.Config, ids []string) (map[string]bool, map[string]bool) {

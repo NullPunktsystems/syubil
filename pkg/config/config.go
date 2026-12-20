@@ -57,6 +57,7 @@ var AllRuleIDs = []string{
 	"SYUBIL032", // Project-wide hard-rules policy engine: syubil.rules.json (policy)
 	"SYUBIL033", // Nil-interface trap, nil-map write, nil context & nil panic prover (nilflow)
 	"SYUBIL034", // Shadowed err, unkeyed external literals & range-mutation prover (structcheck)
+	"SYUBIL035", // Struct lifecycle & state-machine verifier: double-close, use-after-close, Reset drift, uninit map (lifecycle)
 }
 
 // TestConfig configures `syubil test` execution behavior.
