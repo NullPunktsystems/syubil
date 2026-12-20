@@ -48,6 +48,7 @@ func JSONSchema() []byte {
     },
     "rules": {
       "type": "object",
+      "description": "Per-rule configuration for SYUBIL001..SYUBIL040.",
       "additionalProperties": { "$ref": "#/$defs/ruleConfig" }
     },
     "override": {

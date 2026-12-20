@@ -40,9 +40,9 @@ var allProfileNames = []string{
 
 var profileDescriptions = map[string]string{
 	"balanced":     "Default pragmatic profile: errors on high-confidence bugs, warnings on heuristics",
-	"strict":       "Fail-closed on all 39 rules as errors, includes tests, repeat=3, strict contracts",
+	"strict":       "Fail-closed on all 40 rules as errors, includes tests, repeat=3, strict contracts",
 	"fast":         "Sub-second inner-loop profile: core prover (SYUBIL001..005) + pitfalls, no race/proptest",
-	"ci":           "CI/CD gate: all 39 rules enabled, includes tests, 60s timeout, SARIF-friendly",
+	"ci":           "CI/CD gate: all 40 rules enabled, includes tests, 60s timeout, SARIF-friendly",
 	"security":     "Security & AppSec hardening: errors on injection, crypto, secrets, taint, net, SQL, CGO",
 	"zero-test":    "Inline specs + batched auto-test enabled to replace boilerplate *_test.go suites",
 	"aerospace":    "Safety-critical profile: strict prover, typestate, deviance, logiccheck, zero-alloc, no panic",
@@ -148,7 +148,7 @@ func ForProfile(profile string) (*Config, error) {
 				"SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL016",
 				"SYUBIL018", "SYUBIL019", "SYUBIL027",
 				"SYUBIL030", "SYUBIL032", "SYUBIL033",
-				"SYUBIL038", "SYUBIL039":
+				"SYUBIL038", "SYUBIL039", "SYUBIL040":
 				sev = "error"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -204,7 +204,7 @@ func ForProfile(profile string) (*Config, error) {
 			case "SYUBIL009", "SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016",
 				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020",
 				"SYUBIL027", "SYUBIL028", "SYUBIL030", "SYUBIL032", "SYUBIL033",
-				"SYUBIL038", "SYUBIL039":
+				"SYUBIL038", "SYUBIL039", "SYUBIL040":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
 			case "SYUBIL008":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(false), Severity: "off"}
@@ -233,7 +233,7 @@ func ForProfile(profile string) (*Config, error) {
 			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005",
 				"SYUBIL007", "SYUBIL009", "SYUBIL012", "SYUBIL013", "SYUBIL014",
 				"SYUBIL016", "SYUBIL018", "SYUBIL019", "SYUBIL027", "SYUBIL032",
-				"SYUBIL033", "SYUBIL035", "SYUBIL037", "SYUBIL038", "SYUBIL039":
+				"SYUBIL033", "SYUBIL035", "SYUBIL037", "SYUBIL038", "SYUBIL039", "SYUBIL040":
 				sev = "error"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -273,7 +273,7 @@ func ForProfile(profile string) (*Config, error) {
 				"SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016",
 				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020", "SYUBIL025",
 				"SYUBIL027", "SYUBIL031", "SYUBIL032", "SYUBIL033",
-				"SYUBIL038", "SYUBIL039":
+				"SYUBIL038", "SYUBIL039", "SYUBIL040":
 				sev = "error"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -291,7 +291,7 @@ func ForProfile(profile string) (*Config, error) {
 			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005",
 				"SYUBIL007", "SYUBIL009", "SYUBIL012", "SYUBIL014", "SYUBIL016",
 				"SYUBIL018", "SYUBIL019", "SYUBIL024", "SYUBIL025", "SYUBIL026",
-				"SYUBIL032", "SYUBIL033", "SYUBIL035", "SYUBIL037", "SYUBIL038", "SYUBIL039":
+				"SYUBIL032", "SYUBIL033", "SYUBIL035", "SYUBIL037", "SYUBIL038", "SYUBIL039", "SYUBIL040":
 				sev = "error"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}

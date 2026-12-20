@@ -11,8 +11,8 @@ import (
 )
 
 func TestV2All9ProfilesAndRuleCount(t *testing.T) {
-	if len(AllRuleIDs) != 39 {
-		t.Fatalf("expected 39 rules in AllRuleIDs (SYUBIL001..SYUBIL039), got %d", len(AllRuleIDs))
+	if len(AllRuleIDs) != 40 {
+		t.Fatalf("expected 40 rules in AllRuleIDs (SYUBIL001..SYUBIL040), got %d", len(AllRuleIDs))
 	}
 	profiles := AllProfileNames()
 	if len(profiles) != 9 {

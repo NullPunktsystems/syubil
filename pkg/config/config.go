@@ -26,7 +26,7 @@ import (
 // MaxExtendsDepth bounds recursive syubil.toml extends chains.
 const MaxExtendsDepth = 8
 
-// AllRuleIDs lists all 39 orthogonal built-in Syubil rule identifiers in canonical order.
+// AllRuleIDs lists all 40 orthogonal built-in Syubil rule identifiers in canonical order.
 var AllRuleIDs = []string{
 	"SYUBIL001", // Division by zero (prover)
 	"SYUBIL002", // Math domain violation: Sqrt, Acos, Asin, Log (prover)
@@ -67,6 +67,7 @@ var AllRuleIDs = []string{
 	"SYUBIL037", // Logic, symmetry, copy-paste, enum exhaustiveness & dead-field prover (logiccheck)
 	"SYUBIL038", // Universal typestate & resource protocol automaton (typestate)
 	"SYUBIL039", // Subtle Go semantics & niche pitfalls (pitfall)
+	"SYUBIL040", // CFG dataflow anomalies: use-before-nil-check, overwritten err, single-iter loop, truncating int-div, defer-shadowed return (stateflow)
 }
 
 // TestConfig configures `syubil test` execution behavior.
@@ -546,6 +547,7 @@ SYUBIL036 = { enabled = true, severity = "warning" } # Deviant-behavior & statis
 SYUBIL037 = { enabled = true, severity = "warning" } # Logic, symmetry, copy-paste & enum exhaustiveness
 SYUBIL038 = { enabled = true, severity = "error" }   # Universal typestate & resource protocol automaton
 SYUBIL039 = { enabled = true, severity = "error" }   # Subtle Go semantics & niche pitfalls
+SYUBIL040 = { enabled = true, severity = "error" }   # CFG dataflow anomalies (stateflow)
 
 # Example path-scoped override:
 # [[override]]
