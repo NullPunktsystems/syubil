@@ -263,3 +263,53 @@ func buggy() { save(5) }
 		})
 	}
 }
+
+func TestAdversarialEdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "empty file with build tag",
+			src:  "//go:build linux\n\npackage empty\n",
+		},
+		{
+			name: "generic struct with embedded mutex",
+			src: `package gen
+import "sync"
+type Box[T any] struct {
+	sync.Mutex
+	val T
+}
+func (b *Box[T]) Get() T { b.Lock(); defer b.Unlock(); return b.val }
+func (b *Box[T]) Set(v T) { b.Lock(); defer b.Unlock(); b.val = v }
+func (b *Box[T]) Swap(v T) T { b.Lock(); defer b.Unlock(); old := b.val; b.val = v; return old }
+`,
+		},
+		{
+			name: "closures and generic helpers",
+			src: `package gen
+func Map[T, U any](xs []T, fn func(T) U) []U {
+	out := make([]U, len(xs))
+	for i, x := range xs {
+		out[i] = fn(x)
+	}
+	return out
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fnds, err := CheckSources("edge", map[string]string{"edge.go": tc.src}, Options{})
+			if err != nil {
+				t.Fatalf("CheckSources: %v", err)
+			}
+			if len(fnds) != 0 {
+				t.Errorf("expected 0 findings on clean edge case, got %+v", fnds)
+			}
+		})
+	}
+}

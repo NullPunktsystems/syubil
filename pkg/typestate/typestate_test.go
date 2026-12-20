@@ -191,3 +191,65 @@ func bad() {
 		})
 	}
 }
+
+func TestAdversarialEdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "empty file with build tag",
+			src:  "//go:build linux\n\npackage empty\n",
+		},
+		{
+			name: "idiomatic defer tx.Rollback followed by tx.Commit",
+			src: `package edge
+type Tx struct{}
+func BeginTx() (*Tx, error) { return &Tx{}, nil }
+func (t *Tx) Rollback() error { return nil }
+func (t *Tx) Commit() error { return nil }
+func save() error {
+	tx, err := BeginTx()
+	if err != nil { return err }
+	defer tx.Rollback()
+	return tx.Commit()
+}
+`,
+		},
+		{
+			name: "deferred closure releasing generic handle",
+			src: `package edge
+type Handle[T any] struct{}
+func NewHandle[T any]() *Handle[T] { return &Handle[T]{} }
+func (h *Handle[T]) Close() {}
+func run() {
+	h := NewHandle[int]()
+	defer func() { h.Close() }()
+}
+`,
+		},
+		{
+			name: "package-level syscall.Close with fd args",
+			src: `package edge
+import "syscall"
+func closeTwo(a, b int) {
+	syscall.Close(a)
+	syscall.Close(b)
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fnds, err := CheckSources("edge", map[string]string{"edge.go": tc.src}, Options{})
+			if err != nil {
+				t.Fatalf("CheckSources: %v", err)
+			}
+			if len(fnds) != 0 {
+				t.Errorf("expected 0 findings on clean edge case, got %+v", fnds)
+			}
+		})
+	}
+}
