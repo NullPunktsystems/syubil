@@ -36,6 +36,7 @@ const (
 	HasExec                                  // imports "os/exec"
 	HasSyscall                               // imports "syscall" or "golang.org/x/sys"
 	HasJSON                                  // imports "encoding/json"
+	HasHTML                                  // imports "html/template", "text/template", or "html"
 )
 
 // Has reports whether any bit in mask is set.
@@ -109,6 +110,7 @@ func (f ImportFlags) String() string {
 		{HasExec, "Exec"},
 		{HasSyscall, "Syscall"},
 		{HasJSON, "JSON"},
+		{HasHTML, "HTML"},
 	}
 	var b strings.Builder
 	for _, p := range table {
@@ -179,6 +181,8 @@ func classifyImport(path string) ImportFlags {
 		return HasSyscall
 	case "encoding/json":
 		return HasJSON
+	case "html/template", "text/template", "html":
+		return HasHTML
 	}
 
 	var f ImportFlags

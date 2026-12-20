@@ -174,11 +174,17 @@ func (o *Octagon) cellIsNeg(a octCell) bool {
 	return s < 0 || (s == 0 && a.strict)
 }
 
+type octTrailEntry struct {
+	r   uint16
+	c   uint16
+	old octCell
+}
+
 type octSnapshot struct {
-	dim    int
-	closed bool
-	unsat  bool
-	offset int
+	dim       int
+	closed    bool
+	unsat     bool
+	trailMark int
 }
 
 // Octagon is a Difference-Bound Matrix (DBM) solver over octagonal constraints
@@ -199,7 +205,7 @@ type Octagon struct {
 	closed  bool
 	unsat   bool
 	stack   []octSnapshot
-	snapBuf []octCell // reusable flat snapshot arena (zero allocs across Push/Pop cycles)
+	trail   []octTrailEntry // pointer-free undo trail for O(1) Push / sparse Pop
 }
 
 // NewOctagon creates an empty Octagon DBM solver.
@@ -281,41 +287,18 @@ func (o *Octagon) grow(newDim int) {
 	o.dim = newDim
 }
 
-// Push saves the current DBM state onto the incremental scope stack using the
-// reusable flat snapshot arena (zero allocations on steady-state Push/Pop).
+// Push saves the current DBM state onto the incremental scope stack in O(1)
+// time with zero matrix copying via the sparse undo trail.
 func (o *Octagon) Push() {
-	off := len(o.snapBuf)
-	n := o.dim
-	need := n * n
-	if need > 0 {
-		if cap(o.snapBuf)-off < need {
-			newCap := len(o.snapBuf) + need
-			if newCap < cap(o.snapBuf)*2 {
-				newCap = cap(o.snapBuf) * 2
-			}
-			grown := make([]octCell, off, newCap)
-			copy(grown, o.snapBuf)
-			o.snapBuf = grown
-		}
-		o.snapBuf = o.snapBuf[:off+need]
-		stride := o.capDim
-		if stride == n {
-			copy(o.snapBuf[off:off+need], o.m[:need])
-		} else {
-			for r := 0; r < n; r++ {
-				copy(o.snapBuf[off+r*n:off+(r+1)*n], o.m[r*stride:r*stride+n])
-			}
-		}
-	}
 	o.stack = append(o.stack, octSnapshot{
-		dim:    n,
-		closed: o.closed,
-		unsat:  o.unsat,
-		offset: off,
+		dim:       o.dim,
+		closed:    o.closed,
+		unsat:     o.unsat,
+		trailMark: len(o.trail),
 	})
 }
 
-// Pop restores the most recently pushed DBM state.
+// Pop restores the most recently pushed DBM state by rewinding the undo trail.
 func (o *Octagon) Pop() {
 	if len(o.stack) == 0 {
 		return
@@ -325,43 +308,38 @@ func (o *Octagon) Pop() {
 	o.closed = snap.closed
 	o.unsat = snap.unsat
 
-	sn := snap.dim
-	src := o.snapBuf[snap.offset : snap.offset+sn*sn]
 	stride := o.capDim
-
-	if o.dim == sn {
-		if stride == sn {
-			copy(o.m[:sn*sn], src)
-		} else {
-			for r := 0; r < sn; r++ {
-				copy(o.m[r*stride:r*stride+sn], src[r*sn:(r+1)*sn])
-			}
-		}
-		o.snapBuf = o.snapBuf[:snap.offset]
-		return
+	for i := len(o.trail) - 1; i >= snap.trailMark; i-- {
+		e := o.trail[i]
+		o.m[int(e.r)*stride+int(e.c)] = e.old
 	}
+	o.trail = o.trail[:snap.trailMark]
 
 	// Variables added after Push remain registered, with their constraints reset to +Inf.
-	for r := 0; r < o.dim; r++ {
-		dstRow := r * stride
-		if r < sn {
-			copy(o.m[dstRow:dstRow+sn], src[r*sn:(r+1)*sn])
+	if o.dim > snap.dim {
+		sn := snap.dim
+		for r := 0; r < sn; r++ {
+			dstRow := r * stride
 			for c := sn; c < o.dim; c++ {
 				o.m[dstRow+c] = octInf
 			}
-		} else {
+		}
+		for r := sn; r < o.dim; r++ {
+			dstRow := r * stride
 			for c := 0; c < o.dim; c++ {
 				o.m[dstRow+c] = octInf
 			}
 			o.m[dstRow+r] = octZero
 		}
 	}
-	o.snapBuf = o.snapBuf[:snap.offset]
 }
 
 func (o *Octagon) tightenEdge(p, q int, b octCell) {
 	idx := p*o.capDim + q
 	if o.cellLess(b, o.m[idx]) {
+		if len(o.stack) > 0 {
+			o.trail = append(o.trail, octTrailEntry{r: uint16(p), c: uint16(q), old: o.m[idx]})
+		}
 		o.m[idx] = b
 		o.closed = false
 	}
@@ -488,6 +466,7 @@ func (o *Octagon) close() {
 	n := o.dim
 	stride := o.capDim
 	m := o.m
+	recordTrail := len(o.stack) > 0
 
 	// Floyd-Warshall shortest paths.
 	for k := 0; k < n; k++ {
@@ -505,6 +484,9 @@ func (o *Octagon) close() {
 				}
 				cand := o.cellAdd(ik, kj)
 				if o.cellLess(cand, m[iRow+j]) {
+					if recordTrail {
+						o.trail = append(o.trail, octTrailEntry{r: uint16(i), c: uint16(j), old: m[iRow+j]})
+					}
 					m[iRow+j] = cand
 				}
 			}
@@ -536,6 +518,9 @@ func (o *Octagon) close() {
 			}
 			cand := o.cellHalf(o.cellAdd(mi, mj))
 			if o.cellLess(cand, m[iRow+j]) {
+				if recordTrail {
+					o.trail = append(o.trail, octTrailEntry{r: uint16(i), c: uint16(j), old: m[iRow+j]})
+				}
 				m[iRow+j] = cand
 			}
 		}

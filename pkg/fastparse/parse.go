@@ -8,7 +8,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -159,23 +158,33 @@ type moduleInfo struct {
 	path string
 }
 
-// DiscoverPackages walks dir once to discover Go package directories and their
-// candidate .go files without reading or parsing source contents.
+// DiscoverPackages walks dir in parallel using os.ReadDir to discover Go
+// package directories and their candidate .go files without reading or parsing
+// source contents and without redundant per-directory go.mod stat syscalls.
 func DiscoverPackages(dir string, opts Options) ([]PackageFileList, error) {
 	absRoot, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
 
-	var modules []moduleInfo
-	modSeen := make(map[string]struct{})
+	var (
+		mu       sync.Mutex
+		modules  []moduleInfo
+		modSeen  = make(map[string]struct{})
+		pkgFiles = make(map[string][]string)
+	)
 	addMod := func(d string) {
+		mu.Lock()
 		if _, ok := modSeen[d]; ok {
+			mu.Unlock()
 			return
 		}
+		modSeen[d] = struct{}{}
+		mu.Unlock()
 		if mp := parseGoModPath(filepath.Join(d, "go.mod")); mp != "" {
-			modSeen[d] = struct{}{}
+			mu.Lock()
 			modules = append(modules, moduleInfo{dir: d, path: mp})
+			mu.Unlock()
 		}
 	}
 
@@ -193,38 +202,81 @@ func DiscoverPackages(dir string, opts Options) ([]PackageFileList, error) {
 		cur = parent
 	}
 
-	pkgFiles := make(map[string][]string)
-
-	err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+		if workers < 1 {
+			workers = 1
 		}
-		name := d.Name()
-		if d.IsDir() {
-			if path != absRoot && shouldSkipDir(name, opts.SkipDirs) {
-				return filepath.SkipDir
-			}
-			if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
-				addMod(path)
-			}
-			return nil
-		}
-		if !strings.HasSuffix(name, ".go") {
-			return nil
-		}
-		if !opts.IncludeTests && strings.HasSuffix(name, "_test.go") {
-			return nil
-		}
-		pkgDir := filepath.Dir(path)
-		if len(opts.ExcludeGlobs) > 0 && matchesExclude(path, absRoot, opts.ExcludeGlobs) {
-			return nil
-		}
-		pkgFiles[pkgDir] = append(pkgFiles[pkgDir], name)
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
+	if workers > 16 {
+		workers = 16
+	}
+
+	// Parallel BFS directory scanner using os.ReadDir (avoids filepath.WalkDir
+	// serialization and avoids extra os.Stat(go.mod) on every directory).
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+
+	var walkDir func(d string)
+	walkDir = func(d string) {
+		defer wg.Done()
+		entries, readErr := os.ReadDir(d)
+		if readErr != nil {
+			return
+		}
+		var goNames []string
+		var subDirs []string
+		hasGoMod := false
+		for _, ent := range entries {
+			name := ent.Name()
+			if ent.IsDir() {
+				if !shouldSkipDir(name, opts.SkipDirs) {
+					subDirs = append(subDirs, filepath.Join(d, name))
+				}
+				continue
+			}
+			if name == "go.mod" {
+				hasGoMod = true
+				continue
+			}
+			if !strings.HasSuffix(name, ".go") {
+				continue
+			}
+			if !opts.IncludeTests && strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			if len(opts.ExcludeGlobs) > 0 && matchesExclude(filepath.Join(d, name), absRoot, opts.ExcludeGlobs) {
+				continue
+			}
+			goNames = append(goNames, name)
+		}
+		if hasGoMod {
+			addMod(d)
+		}
+		if len(goNames) > 0 {
+			mu.Lock()
+			pkgFiles[d] = goNames
+			mu.Unlock()
+		}
+		for _, sub := range subDirs {
+			select {
+			case sem <- struct{}{}:
+				wg.Add(1)
+				go func(target string) {
+					defer func() { <-sem }()
+					walkDir(target)
+				}(sub)
+			default:
+				wg.Add(1)
+				walkDir(sub)
+			}
+		}
+	}
+
+	wg.Add(1)
+	walkDir(absRoot)
+	wg.Wait()
 
 	// Sort modules longest-dir-first so nested go.mod wins.
 	sort.Slice(modules, func(i, j int) bool {

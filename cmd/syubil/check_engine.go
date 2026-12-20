@@ -293,7 +293,7 @@ func runFastPackages(
 				RelFiles: d.RelFiles,
 			}
 		}
-		hits := store.LookupPackagesParallel(probes, checkCfgHash, workers)
+		hits := store.LookupPackagesFast(probes, checkCfgHash, workers)
 		store.ExpandInvalidatedHits(probes, hits)
 		for i, hit := range hits {
 			if hit.Hit && hit.Result != nil {
@@ -709,7 +709,9 @@ func runPackageAnalyzers(
 	if files := filterSyn(fastparse.SynLoop); len(files) > 0 {
 		addFiltered(alloccheck.CheckFiles(fset, importPath, files, bundle.alloc))
 	}
-	addFiltered(security.CheckFiles(fset, importPath, allAST, bundle.security))
+	if pkgFlags.Has(fastparse.HasOS | fastparse.HasExec | fastparse.HasHTTP | fastparse.HasHTML | fastparse.HasSyscall) {
+		addFiltered(security.CheckFiles(fset, importPath, allAST, bundle.security))
+	}
 
 	// 5. ImportFlags pre-filtered provers (~2 ns skip on irrelevant files).
 	if files := filterMask(fastparse.HasCrypto | fastparse.HasTLS | fastparse.HasMath | fastparse.HasSecretLiteral); len(files) > 0 {

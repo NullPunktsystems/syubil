@@ -121,6 +121,10 @@ func ComputeFileStamps(dir string, relFiles []string, rawSources [][]byte) ([]Fi
 //     remained identical, read only the changed-mtime file(s) and compare
 //     SHA-256. On hash match, refresh the cached mtime and return a hit.
 func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash string) LookupHit {
+	return s.lookupPackage(pkgKey, dir, relFiles, configHash, true)
+}
+
+func (s *Store) lookupPackage(pkgKey, dir string, relFiles []string, configHash string, cloneResult bool) LookupHit {
 	if !s.Enabled() || pkgKey == "" {
 		return LookupHit{}
 	}
@@ -132,10 +136,9 @@ func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash 
 		s.misses.Add(1)
 		return LookupHit{}
 	}
-	// Copy file stamps slice header and metadata snapshot under RLock so we
-	// never hold locks during filesystem syscalls.
-	cachedFiles := make([]FileStamp, len(entry.Files))
-	copy(cachedFiles, entry.Files)
+	// entry and entry.Files are immutable once stored (Tier 2 uses copy-on-write),
+	// so Tier 1 can read them directly with zero allocations outside the lock.
+	cachedFiles := entry.Files
 	s.mu.RUnlock()
 
 	sortedRel := relFiles
@@ -192,12 +195,9 @@ func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash 
 	}
 
 	if len(mtimeChanged) == 0 {
-		s.mu.RLock()
-		res := clonePackageResult(s.pkgs[pkgKey])
-		s.mu.RUnlock()
-		if res == nil {
-			s.misses.Add(1)
-			return LookupHit{}
+		res := entry
+		if cloneResult {
+			res = clonePackageResult(entry)
 		}
 		s.hits.Add(1)
 		s.statHits.Add(1)
@@ -222,18 +222,24 @@ func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash 
 		}
 	}
 
-	// All changed-mtime files had identical SHA-256: refresh mtimes so the next
-	// warm run takes the Tier 1 stat fast-path.
+	// All changed-mtime files had identical SHA-256: copy-on-write update so
+	// concurrent Tier 1 readers never observe mutated FileStamps.
 	s.mu.Lock()
 	cur := s.pkgs[pkgKey]
 	if cur != nil && cur.ConfigHash == configHash && len(cur.Files) == len(sortedRel) {
+		updated := clonePackageResult(cur)
 		for _, idx := range mtimeChanged {
-			cur.Files[idx].MtimeUnixNano = newMtimes[idx]
+			updated.Files[idx].MtimeUnixNano = newMtimes[idx]
 		}
-		cur.UpdatedUnixNano = time.Now().UnixNano()
+		updated.UpdatedUnixNano = time.Now().UnixNano()
+		s.pkgs[pkgKey] = updated
 		s.dirty = true
+		cur = updated
 	}
-	res := clonePackageResult(cur)
+	res := cur
+	if cloneResult {
+		res = clonePackageResult(cur)
+	}
 	s.mu.Unlock()
 
 	if res == nil {
@@ -248,6 +254,17 @@ func (s *Store) LookupPackage(pkgKey, dir string, relFiles []string, configHash 
 // LookupPackagesParallel validates multiple packages concurrently across
 // workers (defaulting to runtime.NumCPU()).
 func (s *Store) LookupPackagesParallel(probes []PackageProbe, configHash string, workers int) []LookupHit {
+	return s.lookupPackagesParallel(probes, configHash, workers, true)
+}
+
+// LookupPackagesFast validates multiple packages concurrently and returns
+// read-only immutable PackageResult pointers without deep-cloning Findings.
+// Callers must NOT mutate the returned PackageResult or its slices.
+func (s *Store) LookupPackagesFast(probes []PackageProbe, configHash string, workers int) []LookupHit {
+	return s.lookupPackagesParallel(probes, configHash, workers, false)
+}
+
+func (s *Store) lookupPackagesParallel(probes []PackageProbe, configHash string, workers int, cloneResult bool) []LookupHit {
 	hits := make([]LookupHit, len(probes))
 	if len(probes) == 0 || !s.Enabled() {
 		return hits
@@ -263,7 +280,7 @@ func (s *Store) LookupPackagesParallel(probes []PackageProbe, configHash string,
 	}
 	if workers == 1 {
 		for i, p := range probes {
-			hits[i] = s.LookupPackage(p.PkgKey, p.Dir, p.RelFiles, configHash)
+			hits[i] = s.lookupPackage(p.PkgKey, p.Dir, p.RelFiles, configHash, cloneResult)
 		}
 		return hits
 	}
@@ -281,7 +298,7 @@ func (s *Store) LookupPackagesParallel(probes []PackageProbe, configHash string,
 			defer wg.Done()
 			for idx := range jobs {
 				p := probes[idx]
-				hits[idx] = s.LookupPackage(p.PkgKey, p.Dir, p.RelFiles, configHash)
+				hits[idx] = s.lookupPackage(p.PkgKey, p.Dir, p.RelFiles, configHash, cloneResult)
 			}
 		}()
 	}
