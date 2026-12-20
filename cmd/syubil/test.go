@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"go/ast"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/NullPunktsystems/syubil/pkg/autotest"
 	"github.com/NullPunktsystems/syubil/pkg/cache"
 	"github.com/NullPunktsystems/syubil/pkg/concurrency"
+	"github.com/NullPunktsystems/syubil/pkg/fasteval"
 	"github.com/NullPunktsystems/syubil/pkg/report"
 	"github.com/NullPunktsystems/syubil/pkg/security"
+	"github.com/NullPunktsystems/syubil/pkg/testaudit"
 	"github.com/NullPunktsystems/syubil/pkg/testengine"
 	"github.com/NullPunktsystems/syubil/pkg/workspace"
 )
@@ -37,10 +42,14 @@ func runTest(args []string) int {
 	noProptestFlag := fs.Bool("no-proptest", false, "disable property tests even if enabled in syubil.toml")
 	keepPropTests := fs.Bool("keep-proptests", false, "keep generated *_syubil_gen_test.go files on disk")
 	failFastFlag := fs.Bool("fail-fast-static", false, "abort before go test when Stage 1 static provers fail")
-	noFailFastFlag := fs.Bool("no-fail-fast", false, "run Stage 2 go test even if Stage 1 has static failures")
+	noFailFastFlag := fs.Bool("no-fail-fast", false, "run Stage 4 go test even if Stage 1 has static failures")
 	skipStatic := fs.Bool("skip-static", false, "skip Stage 1 static provers")
-	skipGoTest := fs.Bool("skip-go-test", false, "skip Stage 2 go test execution (static + proptest only)")
-	changedOnly := fs.Bool("changed-only", false, "skip Stage 2 go test for packages cached as PASS")
+	skipGoTest := fs.Bool("skip-go-test", false, "skip Stage 4 manual go test execution")
+	inlineOnly := fs.Bool("inline-only", false, "run Stage 2 FastEval inline //syubil:* specs only (microsecond mode)")
+	noManual := fs.Bool("no-manual", false, "skip Stage 4 manual *_test.go execution (Static + FastEval + AutoTest v2)")
+	autoTestFlag := fs.Bool("auto-test", false, "run Stage 3 batched cached AutoTest v2")
+	replaceReport := fs.Bool("replace-report", false, "print *_test.go replaceability summary via testaudit")
+	changedOnly := fs.Bool("changed-only", false, "skip Stage 4 go test for packages cached as PASS")
 	runPattern := fs.String("run", "", "pass -run pattern to go test")
 	fuzzPattern := fs.String("fuzz", "", "pass -fuzz pattern to go test")
 	fuzzTime := fs.Duration("fuzztime", 0, "pass -fuzztime duration to go test")
@@ -59,13 +68,22 @@ func runTest(args []string) int {
 		fmt.Fprintf(os.Stderr, "syubil test: %v\n", err)
 		return 2
 	}
+	paths := fs.Args()
+	if len(paths) == 0 {
+		paths = []string{"./..."}
+	}
+
+	// Fast path: --inline-only runs Stage 2 FastEval inline specs directly in microseconds.
+	if *inlineOnly {
+		return runInlineOnly(wd, paths, *jsonOut)
+	}
+
 	cfg, err := resolveConfig(wd, cf)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "syubil test: %v\n", err)
 		return 2
 	}
 
-	// Merge [test] config defaults with explicit CLI flags.
 	useRace := cfg.Test.Race
 	if *raceFlag {
 		useRace = true
@@ -109,11 +127,6 @@ func runTest(args []string) int {
 		store, _ = cache.Open("")
 	}
 
-	paths := fs.Args()
-	if len(paths) == 0 {
-		paths = []string{"./..."}
-	}
-
 	secOpts := securityOptionsFromConfig(cfg)
 	concOpts := concurrencyOptionsFromConfig(cfg)
 
@@ -127,7 +140,7 @@ func runTest(args []string) int {
 	opts.KeepPropTests = *keepPropTests
 	opts.FailFastStatic = useFailFast
 	opts.SkipStatic = *skipStatic
-	opts.SkipGoTest = *skipGoTest
+	opts.SkipGoTest = *skipGoTest || *noManual
 	opts.ChangedOnly = *changedOnly
 	opts.RunPattern = *runPattern
 	opts.Fuzz = *fuzzPattern
@@ -178,6 +191,31 @@ func runTest(args []string) int {
 		},
 	}
 
+	// Stage 2: FastEval inline //syubil:* specs across target directories.
+	feReports, feFailed, feFallbacks := runFastEvalStage(wd, paths)
+
+	// Stage 3: Batched Cached AutoTest v2 (runs when --auto-test, --no-manual, or FastEval had fallbacks).
+	var autoRep *autotest.Report
+	if *autoTestFlag || *noManual || feFallbacks > 0 {
+		autoCacheDir := ""
+		if !cfg.NoCache && cfg.CacheDir != "" {
+			autoCacheDir = filepath.Join(cfg.CacheDir, "autotest")
+		}
+		var aerr error
+		autoRep, aerr = autotest.Run(autotest.Options{
+			WorkDir:  wd,
+			Patterns: paths,
+			Race:     useRace,
+			Timeout:  15 * time.Second,
+			CacheDir: autoCacheDir,
+			NoCache:  cfg.NoCache,
+		})
+		if aerr != nil {
+			fmt.Fprintf(os.Stderr, "syubil test: auto-test stage: %v\n", aerr)
+		}
+	}
+
+	// Stage 1 (Static) + Stage 4 (Manual *_test.go) via testengine.
 	ctx := context.Background()
 	if *timeout > 0 {
 		var cancel context.CancelFunc
@@ -234,8 +272,24 @@ func runTest(args []string) int {
 			fmt.Fprintf(os.Stderr, "syubil test: %v\n", err)
 			return 2
 		}
+		printUnifiedStagesSummary(feReports, autoRep)
+		if *replaceReport {
+			if auditRep, aerr := testaudit.Run(testaudit.Options{WorkDir: wd, Patterns: paths}); aerr == nil {
+				fmt.Printf("\nTest Replaceability: %.1f%% tests (%d/%d), %.1f%% files (%d/%d) [static=%d auto=%d inline=%d manual=%d]\n",
+					auditRep.ReplaceableTestsPct,
+					auditRep.ProvedStatic+auditRep.CoveredAutoTest+auditRep.ConvertibleInline, auditRep.TotalTests,
+					auditRep.ReplaceableFilesPct, auditRep.ReplaceableFiles, auditRep.TotalFiles,
+					auditRep.ProvedStatic, auditRep.CoveredAutoTest, auditRep.ConvertibleInline, auditRep.KeepManual)
+			}
+		}
 	}
 
+	if feFailed > 0 {
+		return 1
+	}
+	if autoRep != nil && len(autoRep.Failures) > 0 {
+		return 1
+	}
 	if !res.Success() {
 		return 1
 	}
@@ -243,4 +297,131 @@ func runTest(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func runInlineOnly(wd string, paths []string, jsonOut bool) int {
+	start := time.Now()
+	reports, failed, fallbacks := runFastEvalStage(wd, paths)
+	passed, totalCases := 0, 0
+	for _, r := range reports {
+		passed += r.Passed
+		totalCases += r.TotalCases
+	}
+	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(reports)
+	} else {
+		for _, r := range reports {
+			for _, cr := range r.Results {
+				if cr.Status == fasteval.StatusFail {
+					fmt.Printf("FAIL [fasteval] %s:%d %s: %s\n", cr.Directive.File, cr.Directive.Line, cr.Directive.Raw, cr.Message)
+				}
+			}
+		}
+		status := "PASS"
+		if failed > 0 {
+			status = "FAIL"
+		}
+		fmt.Printf("%s inline-only: %d passed, %d failed, %d fallbacks (%d cases) in %.2f ms\n",
+			status, passed, failed, fallbacks, totalCases, elapsedMs)
+	}
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}
+
+func runFastEvalStage(wd string, paths []string) ([]*fasteval.PackageReport, int, int) {
+	dirs := collectGoDirs(wd, paths)
+	var reports []*fasteval.PackageReport
+	totalFailed, totalFallbacks := 0, 0
+	opts := fasteval.DefaultOptions()
+	for _, d := range dirs {
+		rep, err := fasteval.RunDir(d, opts)
+		if err != nil || len(rep.Results) == 0 {
+			continue
+		}
+		reports = append(reports, rep)
+		totalFailed += rep.Failed
+		totalFallbacks += rep.Fallbacks
+	}
+	return reports, totalFailed, totalFallbacks
+}
+
+func printUnifiedStagesSummary(feReports []*fasteval.PackageReport, autoRep *autotest.Report) {
+	if len(feReports) > 0 {
+		passed, failed, fallbacks, cases := 0, 0, 0, 0
+		var ms float64
+		for _, r := range feReports {
+			passed += r.Passed
+			failed += r.Failed
+			fallbacks += r.Fallbacks
+			cases += r.TotalCases
+			ms += r.ElapsedMs
+			for _, cr := range r.Results {
+				if cr.Status == fasteval.StatusFail {
+					fmt.Printf("FAIL [fasteval] %s:%d %s: %s\n", cr.Directive.File, cr.Directive.Line, cr.Directive.Raw, cr.Message)
+				}
+			}
+		}
+		fmt.Printf("Stage 2 (FastEval Inline): %d passed, %d failed, %d fallbacks (%d cases) in %.2f ms\n",
+			passed, failed, fallbacks, cases, ms)
+	}
+	if autoRep != nil {
+		for _, f := range autoRep.Failures {
+			fmt.Printf("FAIL [auto-test:%s] %s.%s: %s\n  Repro: %s\n", f.Kind, f.Package, f.Function, f.Message, f.Repro)
+		}
+		fmt.Printf("Stage 3 (AutoTest v2): %d packages (%d cached), %d cases (%d fasteval), %d failures in %.2f ms\n",
+			len(autoRep.Packages), autoRep.CachedPackages, autoRep.TotalCases, autoRep.FastEvalCases, len(autoRep.Failures), autoRep.ElapsedMs)
+	}
+}
+
+func collectGoDirs(wd string, patterns []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(d string) {
+		abs, err := filepath.Abs(d)
+		if err != nil || seen[abs] {
+			return
+		}
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
+				seen[abs] = true
+				out = append(out, abs)
+				return
+			}
+		}
+	}
+	for _, pat := range patterns {
+		recursive := strings.HasSuffix(pat, "/...") || pat == "..."
+		base := strings.TrimSuffix(pat, "/...")
+		if base == "..." || base == "" {
+			base = "."
+		}
+		if !filepath.IsAbs(base) {
+			base = filepath.Join(wd, base)
+		}
+		if !recursive {
+			add(base)
+			continue
+		}
+		_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if p != base && (strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata" || name == "node_modules") {
+				return filepath.SkipDir
+			}
+			add(p)
+			return nil
+		})
+	}
+	return out
 }

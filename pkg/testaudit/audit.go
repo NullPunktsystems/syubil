@@ -399,11 +399,9 @@ func collectPackageCalls(body *ast.BlockStmt, pidx *pkgIndex) []string {
 		if !ok {
 			return true
 		}
-		if id, ok := call.Fun.(*ast.Ident); ok {
-			if _, exists := pidx.funcFile[id.Name]; exists && !seen[id.Name] {
-				seen[id.Name] = true
-				out = append(out, id.Name)
-			}
+		if fnName, ok := pkgCallName(call, pidx); ok && !seen[fnName] {
+			seen[fnName] = true
+			out = append(out, fnName)
 		}
 		return true
 	})
@@ -435,12 +433,16 @@ func detectAutoTestCoverage(fd *ast.FuncDecl, calledFuncs []string, pidx *pkgInd
 		if kind, ok := pidx.autoProps[fn]; ok {
 			switch kind {
 			case behavioral.PropertyRoundTrip:
-				if strings.Contains(lowerName, "roundtrip") || strings.Contains(lowerName, "encode") || strings.Contains(lowerName, "decode") {
+				if strings.Contains(lowerName, "roundtrip") || strings.Contains(lowerName, "encode") || strings.Contains(lowerName, "decode") || strings.Contains(lowerName, "marshal") {
 					return fmt.Sprintf("round-trip property on %s covered by syubil auto-test", fn)
 				}
 			case behavioral.PropertyIdempotent:
 				if strings.Contains(lowerName, "idemp") || strings.Contains(lowerName, "normalize") || strings.Contains(lowerName, "clean") {
 					return fmt.Sprintf("idempotence property on %s covered by syubil auto-test", fn)
+				}
+			case behavioral.PropertyCloneEqual:
+				if strings.Contains(lowerName, "clone") || strings.Contains(lowerName, "copy") {
+					return fmt.Sprintf("clone/equal property on %s covered by syubil auto-test", fn)
 				}
 			}
 		}
@@ -448,8 +450,8 @@ func detectAutoTestCoverage(fd *ast.FuncDecl, calledFuncs []string, pidx *pkgInd
 	if strings.Contains(lowerName, "doubleclose") || strings.Contains(lowerName, "lifecycle") {
 		return "lifecycle/double-close behavior covered by syubil auto-test"
 	}
-	if strings.Contains(lowerName, "zerovalue") && isPanicOrBoundsCheckOnly(fd.Body) {
-		return "zero-value panic safety covered by syubil auto-test"
+	if (strings.Contains(lowerName, "zerovalue") || strings.Contains(lowerName, "nopanic") || strings.Contains(lowerName, "doesnotpanic")) && isPanicOrBoundsCheckOnly(fd.Body) {
+		return "zero-value / no-panic boundary safety covered by syubil auto-test"
 	}
 	return ""
 }
@@ -460,8 +462,7 @@ func extractInlineDirectives(fset *token.FileSet, body *ast.BlockStmt, pidx *pkg
 		return fn, []string{tableDir}
 	}
 
-	// 2. Try direct assertion pattern: `if got := Foo(1, 2); got != 3 { t.Error(...) }`
-	//    or `got := Foo(1, 2); if got != 3 { ... }` or `_, err := Parse(""); if err == nil { ... }`.
+	// 2. Try direct assertion pattern across top-level statements and t.Run subtests.
 	var targetFn string
 	var dirs []string
 	varVals := make(map[string]*ast.CallExpr) // varName -> package func call
@@ -496,46 +497,75 @@ func extractInlineDirectives(fset *token.FileSet, body *ast.BlockStmt, pidx *pkg
 		}
 	}
 
-	for _, stmt := range body.List {
-		switch s := stmt.(type) {
-		case *ast.AssignStmt:
-			recordAssign(s)
-		case *ast.IfStmt:
-			if as, ok := s.Init.(*ast.AssignStmt); ok {
-				recordAssign(as)
-			}
-			bin, ok := s.Cond.(*ast.BinaryExpr)
-			if !ok {
-				continue
-			}
-			// `if err == nil { t.Fatal(...) }` -> `//syubil:error_case <call>`
-			if bin.Op == token.EQL && isNilIdent(bin.Y) {
-				if id, ok := bin.X.(*ast.Ident); ok {
-					if call, exists := errVars[id.Name]; exists && containsTestFail(s.Body) {
-						dirs = append(dirs, fmt.Sprintf("//syubil:error_case %s", exprStr(fset, call)))
-						continue
-					}
-				}
-			}
-			// `if got != want { t.Error(...) }` -> `//syubil:case <call> == <want>`
-			if bin.Op == token.NEQ && containsTestFail(s.Body) {
-				if id, ok := bin.X.(*ast.Ident); ok {
-					if call, exists := varVals[id.Name]; exists && isSimpleLiteral(bin.Y) {
-						dirs = append(dirs, fmt.Sprintf("//syubil:case %s == %s", exprStr(fset, call), exprStr(fset, bin.Y)))
-						continue
-					}
-				}
-				if call, ok := bin.X.(*ast.CallExpr); ok {
-					if fnName, isPkg := pkgCallName(call, pidx); isPkg && allLiteralArgs(call.Args) && isSimpleLiteral(bin.Y) {
-						if targetFn == "" {
-							targetFn = fnName
+	var scanStmts func(stmts []ast.Stmt)
+	scanStmts = func(stmts []ast.Stmt) {
+		for _, stmt := range stmts {
+			switch s := stmt.(type) {
+			case *ast.AssignStmt:
+				recordAssign(s)
+			case *ast.ExprStmt:
+				// Recurse into t.Run("name", func(t *testing.T) { ... })
+				if call, ok := s.X.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Run" && len(call.Args) == 2 {
+						if fl, ok := call.Args[1].(*ast.FuncLit); ok && fl.Body != nil {
+							scanStmts(fl.Body.List)
 						}
-						dirs = append(dirs, fmt.Sprintf("//syubil:case %s == %s", exprStr(fset, call), exprStr(fset, bin.Y)))
+					}
+				}
+			case *ast.IfStmt:
+				if as, ok := s.Init.(*ast.AssignStmt); ok {
+					recordAssign(as)
+				}
+				if !containsTestFail(s.Body) {
+					continue
+				}
+				// `!reflect.DeepEqual(got, want)`
+				if un, ok := s.Cond.(*ast.UnaryExpr); ok && un.Op == token.NOT {
+					if call, ok := un.X.(*ast.CallExpr); ok {
+						if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "DeepEqual" && len(call.Args) == 2 {
+							if id, ok := call.Args[0].(*ast.Ident); ok {
+								if origCall, exists := varVals[id.Name]; exists && isSimpleLiteral(call.Args[1]) {
+									dirs = append(dirs, fmt.Sprintf("//syubil:case %s == %s", callWithoutPkgPrefix(fset, origCall, pidx), exprStr(fset, call.Args[1])))
+									continue
+								}
+							}
+						}
+					}
+				}
+				bin, ok := s.Cond.(*ast.BinaryExpr)
+				if !ok {
+					continue
+				}
+				// `if err == nil { t.Fatal(...) }` -> `//syubil:error_case <call>`
+				if bin.Op == token.EQL && isNilIdent(bin.Y) {
+					if id, ok := bin.X.(*ast.Ident); ok {
+						if call, exists := errVars[id.Name]; exists {
+							dirs = append(dirs, fmt.Sprintf("//syubil:error_case %s", callWithoutPkgPrefix(fset, call, pidx)))
+							continue
+						}
+					}
+				}
+				// `if got != want { t.Error(...) }` -> `//syubil:case <call> == <want>`
+				if bin.Op == token.NEQ {
+					if id, ok := bin.X.(*ast.Ident); ok {
+						if call, exists := varVals[id.Name]; exists && isSimpleLiteral(bin.Y) {
+							dirs = append(dirs, fmt.Sprintf("//syubil:case %s == %s", callWithoutPkgPrefix(fset, call, pidx), exprStr(fset, bin.Y)))
+							continue
+						}
+					}
+					if call, ok := bin.X.(*ast.CallExpr); ok {
+						if fnName, isPkg := pkgCallName(call, pidx); isPkg && allLiteralArgs(call.Args) && isSimpleLiteral(bin.Y) {
+							if targetFn == "" {
+								targetFn = fnName
+							}
+							dirs = append(dirs, fmt.Sprintf("//syubil:case %s == %s", callWithoutPkgPrefix(fset, call, pidx), exprStr(fset, bin.Y)))
+						}
 					}
 				}
 			}
 		}
 	}
+	scanStmts(body.List)
 
 	return targetFn, dirs
 }
@@ -626,7 +656,20 @@ func extractTableDirective(fset *token.FileSet, body *ast.BlockStmt, pidx *pkgIn
 			}
 		}
 		if wantExpr == nil {
-			return "", ""
+			// Check for `wantErr: true` -> `-> err`
+			for _, errKey := range []string{"wantErr", "expectErr", "wantError", "shouldErr"} {
+				if ex, ok := kvMap[errKey]; ok {
+					if id, ok := ex.(*ast.Ident); ok && id.Name == "true" {
+						rows = append(rows, fmt.Sprintf("(%s)->err", strings.Join(args, ",")))
+						wantExpr = ex
+						break
+					}
+				}
+			}
+			if wantExpr == nil {
+				return "", ""
+			}
+			continue
 		}
 		rows = append(rows, fmt.Sprintf("(%s)->%s", strings.Join(args, ","), exprStr(fset, wantExpr)))
 	}
@@ -637,12 +680,26 @@ func extractTableDirective(fset *token.FileSet, body *ast.BlockStmt, pidx *pkgIn
 }
 
 func pkgCallName(call *ast.CallExpr, pidx *pkgIndex) (string, bool) {
-	id, ok := call.Fun.(*ast.Ident)
-	if !ok {
-		return "", false
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		_, exists := pidx.funcFile[fn.Name]
+		return fn.Name, exists
+	case *ast.SelectorExpr:
+		// Support black-box `package foo_test` calling `foo.Bar(...)`
+		if id, ok := fn.X.(*ast.Ident); ok && id.Name == pidx.pkgName {
+			_, exists := pidx.funcFile[fn.Sel.Name]
+			return fn.Sel.Name, exists
+		}
 	}
-	_, exists := pidx.funcFile[id.Name]
-	return id.Name, exists
+	return "", false
+}
+
+func callWithoutPkgPrefix(fset *token.FileSet, call *ast.CallExpr, pidx *pkgIndex) string {
+	s := exprStr(fset, call)
+	if pidx.pkgName != "" && strings.HasPrefix(s, pidx.pkgName+".") {
+		return strings.TrimPrefix(s, pidx.pkgName+".")
+	}
+	return s
 }
 
 func allLiteralArgs(args []ast.Expr) bool {
@@ -663,6 +720,29 @@ func isSimpleLiteral(e ast.Expr) bool {
 	case *ast.UnaryExpr:
 		if x.Op == token.SUB || x.Op == token.ADD {
 			return isSimpleLiteral(x.X)
+		}
+	case *ast.CompositeLit:
+		// Allow small slice/array literals of simple literals like `[]int{1, 2}`
+		if _, isArr := x.Type.(*ast.ArrayType); isArr && len(x.Elts) <= 8 {
+			for _, el := range x.Elts {
+				if !isSimpleLiteral(el) {
+					return false
+				}
+			}
+			return true
+		}
+	case *ast.CallExpr:
+		// Allow primitive conversions like `[]byte("hi")`, `int64(5)`, `float64(1)`
+		if len(x.Args) == 1 && isSimpleLiteral(x.Args[0]) {
+			if _, isArr := x.Fun.(*ast.ArrayType); isArr {
+				return true
+			}
+			if id, ok := x.Fun.(*ast.Ident); ok {
+				switch id.Name {
+				case "int", "int64", "int32", "uint", "uint64", "float64", "float32", "string", "byte", "rune":
+					return true
+				}
+			}
 		}
 	}
 	return false

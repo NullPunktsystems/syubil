@@ -245,6 +245,13 @@ func Run(opts Options) (*Report, error) {
 
 		if plan.TotalCases == 0 {
 			plan.SkippedReason = "no synthesizable exported targets"
+			if !opts.DryRun && cacheDir != "" && pkgHash != "" {
+				saveCacheEntry(cacheDir, pkgHash, cacheEntry{
+					PkgName:    insp.pkgName,
+					TotalCases: 0,
+					Passed:     true,
+				})
+			}
 			rep.Packages = append(rep.Packages, plan)
 			continue
 		}

@@ -10,6 +10,7 @@ package fasteval
 
 import (
 	"fmt"
+	"go/ast"
 	"math"
 	"strings"
 
@@ -94,7 +95,13 @@ const (
 	vkStruct
 	vkPtr
 	vkError
+	vkFunc
 )
+
+type funcVal struct {
+	lit      *ast.FuncLit
+	captured []map[string]*Value
+}
 
 type structVal struct {
 	typeName string
@@ -128,6 +135,7 @@ type Value struct {
 	st    *structVal
 	ptr   *ptrVal
 	err   *errVal
+	fn    *funcVal
 }
 
 func nilVal() Value             { return Value{kind: vkNil, isNil: true} }
@@ -248,6 +256,8 @@ func formatValue(v Value) string {
 			return "nil"
 		}
 		return fmt.Sprintf("error(%q)", v.err.msg)
+	case vkFunc:
+		return "<func>"
 	default:
 		return "<unknown>"
 	}

@@ -160,3 +160,73 @@ func NewPool() int { return 0 }
 		t.Errorf("missing expected signals: fuel=%v os=%v divZero=%v; results=%+v", sawFuel, sawOS, sawDivZero, rep.Results)
 	}
 }
+
+func TestFastEvalClosuresDeferAndSlices(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	src := `package rich
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+)
+
+//syubil:case MakeAdder(10) == 15
+func MakeAdder(base int) int {
+	add := func(x int) int { return base + x }
+	return add(5)
+}
+
+//syubil:case DeferModify(3) == 13
+func DeferModify(x int) (res int) {
+	defer func() { res += 10 }()
+	return x
+}
+
+//syubil:case DeferLIFO() == "ab"
+func DeferLIFO() (out string) {
+	defer func() { out += "b" }()
+	defer func() { out += "a" }()
+	return ""
+}
+
+//syubil:case SortAndMax([]int{3, 1, 2}) == 3
+func SortAndMax(xs []int) int {
+	cp := slices.Clone(xs)
+	slices.Sort(cp)
+	if !slices.Contains(cp, 2) {
+		return -1
+	}
+	return slices.Max(cp)
+}
+
+//syubil:case SplitKeyVal("k=v") == ("k", "v", true)
+func SplitKeyVal(s string) (string, string, bool) {
+	return strings.Cut(s, "=")
+}
+
+//syubil:case RoundQuote("hi") == "hi"
+func RoundQuote(s string) string {
+	q := strconv.Quote(s)
+	u, _ := strconv.Unquote(q)
+	return u
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "rich.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := RunDir(dir, DefaultOptions())
+	if err != nil {
+		t.Fatalf("RunDir: %v", err)
+	}
+	if rep.Passed != 6 || rep.Failed != 0 || rep.Fallbacks != 0 {
+		for _, r := range rep.Results {
+			if r.Status != StatusPass {
+				t.Errorf("directive %q: status=%s msg=%q fallback=%q", r.Directive.Raw, r.Status, r.Message, r.FallbackReason)
+			}
+		}
+		t.Fatalf("expected 6 passes, got passed=%d failed=%d fallbacks=%d", rep.Passed, rep.Failed, rep.Fallbacks)
+	}
+}

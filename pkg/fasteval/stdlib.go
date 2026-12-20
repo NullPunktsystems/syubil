@@ -52,6 +52,9 @@ func evalStdlibCall(pkgPath, fn string, args []Value) ([]Value, error) {
 		if fn == "New" && len(args) == 1 && args[0].kind == vkString {
 			return []Value{errorVal(args[0].s, "")}, nil
 		}
+		if fn == "Is" && len(args) == 2 {
+			return []Value{boolVal(valuesEqual(args[0], args[1]))}, nil
+		}
 	case "fmt":
 		return evalFmtCall(fn, args)
 	case "bytes":
@@ -60,6 +63,8 @@ func evalStdlibCall(pkgPath, fn string, args []Value) ([]Value, error) {
 		return evalUnicodeCall(fn, args)
 	case "sort":
 		return evalSortCall(fn, args)
+	case "slices":
+		return evalSlicesCall(fn, args)
 	}
 	return nil, errFallback{reason: fmt.Sprintf("unsupported stdlib call %s.%s", pkgPath, fn)}
 }
@@ -194,6 +199,45 @@ func evalStringsCall(fn string, args []Value) ([]Value, error) {
 			}
 			return []Value{stringVal(strings.Join(parts, args[1].s))}, nil
 		}
+	case "Cut":
+		a, ok1 := strArg(0)
+		b, ok2 := strArg(1)
+		if ok1 && ok2 {
+			before, after, found := strings.Cut(a, b)
+			return []Value{stringVal(before), stringVal(after), boolVal(found)}, nil
+		}
+	case "CutPrefix":
+		a, ok1 := strArg(0)
+		b, ok2 := strArg(1)
+		if ok1 && ok2 {
+			after, found := strings.CutPrefix(a, b)
+			return []Value{stringVal(after), boolVal(found)}, nil
+		}
+	case "CutSuffix":
+		a, ok1 := strArg(0)
+		b, ok2 := strArg(1)
+		if ok1 && ok2 {
+			before, found := strings.CutSuffix(a, b)
+			return []Value{stringVal(before), boolVal(found)}, nil
+		}
+	case "LastIndex":
+		a, ok1 := strArg(0)
+		b, ok2 := strArg(1)
+		if ok1 && ok2 {
+			return []Value{intVal(int64(strings.LastIndex(a, b)))}, nil
+		}
+	case "TrimLeft":
+		a, ok1 := strArg(0)
+		b, ok2 := strArg(1)
+		if ok1 && ok2 {
+			return []Value{stringVal(strings.TrimLeft(a, b))}, nil
+		}
+	case "TrimRight":
+		a, ok1 := strArg(0)
+		b, ok2 := strArg(1)
+		if ok1 && ok2 {
+			return []Value{stringVal(strings.TrimRight(a, b))}, nil
+		}
 	}
 	return nil, errFallback{reason: "unsupported strings." + fn}
 }
@@ -320,6 +364,29 @@ func evalStrconvCall(fn string, args []Value) ([]Value, error) {
 				return []Value{boolVal(false), errorVal(err.Error(), "")}, nil
 			}
 			return []Value{boolVal(v), nilVal()}, nil
+		}
+	case "Quote":
+		if len(args) == 1 && args[0].kind == vkString {
+			return []Value{stringVal(strconv.Quote(args[0].s))}, nil
+		}
+	case "Unquote":
+		if len(args) == 1 && args[0].kind == vkString {
+			v, err := strconv.Unquote(args[0].s)
+			if err != nil {
+				return []Value{stringVal(""), errorVal(err.Error(), "")}, nil
+			}
+			return []Value{stringVal(v), nilVal()}, nil
+		}
+	case "ParseFloat":
+		if len(args) == 2 && args[0].kind == vkString {
+			bits, ok := args[1].asInt()
+			if ok {
+				v, err := strconv.ParseFloat(args[0].s, int(bits))
+				if err != nil {
+					return []Value{floatVal(0), errorVal(err.Error(), "")}, nil
+				}
+				return []Value{floatVal(v), nilVal()}, nil
+			}
 		}
 	}
 	return nil, errFallback{reason: "unsupported strconv." + fn}
@@ -463,6 +530,102 @@ func evalSortCall(fn string, args []Value) ([]Value, error) {
 		return nil, nil
 	}
 	return nil, errFallback{reason: "unsupported sort." + fn}
+}
+
+func evalSlicesCall(fn string, args []Value) ([]Value, error) {
+	switch fn {
+	case "Contains":
+		if len(args) == 2 && args[0].kind == vkSlice {
+			for _, el := range args[0].sl {
+				if valuesEqual(el, args[1]) {
+					return []Value{boolVal(true)}, nil
+				}
+			}
+			return []Value{boolVal(false)}, nil
+		}
+	case "Index":
+		if len(args) == 2 && args[0].kind == vkSlice {
+			for i, el := range args[0].sl {
+				if valuesEqual(el, args[1]) {
+					return []Value{intVal(int64(i))}, nil
+				}
+			}
+			return []Value{intVal(-1)}, nil
+		}
+	case "Equal":
+		if len(args) == 2 && args[0].kind == vkSlice && args[1].kind == vkSlice {
+			return []Value{boolVal(valuesEqual(args[0], args[1]))}, nil
+		}
+	case "Clone":
+		if len(args) == 1 && args[0].kind == vkSlice {
+			if args[0].isNil {
+				return []Value{sliceVal(nil)}, nil
+			}
+			cp := make([]Value, len(args[0].sl))
+			copy(cp, args[0].sl)
+			return []Value{sliceVal(cp)}, nil
+		}
+	case "Reverse":
+		if len(args) == 1 && args[0].kind == vkSlice {
+			sl := args[0].sl
+			for i, j := 0, len(sl)-1; i < j; i, j = i+1, j-1 {
+				sl[i], sl[j] = sl[j], sl[i]
+			}
+			return nil, nil
+		}
+	case "Min", "Max":
+		if len(args) == 1 && args[0].kind == vkSlice {
+			if len(args[0].sl) == 0 {
+				return nil, errPanic{msg: "slices." + fn + ": empty list"}
+			}
+			best := args[0].sl[0]
+			for _, cur := range args[0].sl[1:] {
+				cmp, err := compareValues(cur, best)
+				if err != nil {
+					return nil, err
+				}
+				if (fn == "Min" && cmp < 0) || (fn == "Max" && cmp > 0) {
+					best = cur
+				}
+			}
+			return []Value{best}, nil
+		}
+	case "Sort":
+		if len(args) == 1 && args[0].kind == vkSlice {
+			sl := args[0].sl
+			var cmpErr error
+			sort.SliceStable(sl, func(i, j int) bool {
+				if cmpErr != nil {
+					return false
+				}
+				c, err := compareValues(sl[i], sl[j])
+				if err != nil {
+					cmpErr = err
+					return false
+				}
+				return c < 0
+			})
+			if cmpErr != nil {
+				return nil, cmpErr
+			}
+			return nil, nil
+		}
+	case "Compact":
+		if len(args) == 1 && args[0].kind == vkSlice {
+			sl := args[0].sl
+			if len(sl) <= 1 {
+				return []Value{args[0]}, nil
+			}
+			out := []Value{sl[0]}
+			for _, el := range sl[1:] {
+				if !valuesEqual(el, out[len(out)-1]) {
+					out = append(out, el)
+				}
+			}
+			return []Value{sliceVal(out)}, nil
+		}
+	}
+	return nil, errFallback{reason: "unsupported slices." + fn}
 }
 
 func valueToGoAny(v Value) any {

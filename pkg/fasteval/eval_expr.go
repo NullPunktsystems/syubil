@@ -233,6 +233,11 @@ func (e *evaluator) evalExpr(expr ast.Expr) (Value, error) {
 	case *ast.CompositeLit:
 		return e.evalCompositeLit(x)
 
+	case *ast.FuncLit:
+		snap := make([]map[string]*Value, len(e.scopes))
+		copy(snap, e.scopes)
+		return Value{kind: vkFunc, fn: &funcVal{lit: x, captured: snap}}, nil
+
 	default:
 		return Value{}, errFallback{reason: fmt.Sprintf("unsupported expression %T", expr)}
 	}
@@ -365,12 +370,33 @@ func (e *evaluator) evalCall(call *ast.CallExpr) ([]Value, error) {
 
 	id, ok := call.Fun.(*ast.Ident)
 	if !ok {
+		// Support immediately-invoked or expression-returned closures: `func(...) { ... }(args)`
+		fnVal, err := e.evalExpr(call.Fun)
+		if err != nil {
+			return nil, err
+		}
+		if fnVal.kind == vkFunc && fnVal.fn != nil {
+			args, err := e.evalArgs(call.Args)
+			if err != nil {
+				return nil, err
+			}
+			return e.callFuncLit(fnVal.fn, args)
+		}
 		return nil, errFallback{reason: "indirect function call"}
 	}
 
 	// Builtins & primitive type conversions.
 	if handled, vals, err := e.evalBuiltinOrConv(id.Name, call.Args); handled {
 		return vals, err
+	}
+
+	// Local variable holding a closure.
+	if p, exists := e.lookupPtr(id.Name); exists && p.kind == vkFunc && p.fn != nil {
+		args, err := e.evalArgs(call.Args)
+		if err != nil {
+			return nil, err
+		}
+		return e.callFuncLit(p.fn, args)
 	}
 
 	// Local package function.
@@ -501,6 +527,33 @@ func (e *evaluator) evalBuiltinOrConv(name string, argExprs []ast.Expr) (bool, [
 			}
 		}
 		return true, nil, nil
+
+	case "clear":
+		if len(argExprs) != 1 {
+			return true, nil, errFallback{reason: "clear arity"}
+		}
+		v, err := e.evalExpr(argExprs[0])
+		if err != nil {
+			return true, nil, err
+		}
+		if v.kind == vkMap && !v.isNil && v.mp != nil {
+			clear(v.mp.entries)
+			return true, nil, nil
+		}
+		if v.kind == vkSlice && !v.isNil {
+			for i := range v.sl {
+				v.sl[i] = nilVal()
+			}
+			return true, nil, nil
+		}
+		return true, nil, errFallback{reason: "clear on unsupported type"}
+
+	case "new":
+		if len(argExprs) != 1 {
+			return true, nil, errFallback{reason: "new arity"}
+		}
+		z := e.zeroForTypeExpr(argExprs[0])
+		return true, []Value{{kind: vkPtr, ptr: &ptrVal{elem: &z}}}, nil
 
 	case "min", "max":
 		if len(argExprs) < 1 {

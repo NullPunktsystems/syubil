@@ -6,142 +6,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"path"
-	"strconv"
 )
-
-// PackageEnv holds the indexed AST declarations for a single Go package.
-type PackageEnv struct {
-	PkgName   string
-	Funcs     map[string]*ast.FuncDecl
-	Methods   map[string]map[string]*ast.FuncDecl // recvType -> methodName -> decl
-	Structs   map[string][]string                 // structName -> field names in order
-	Imports   map[string]string                   // alias -> import path
-	Consts    map[string]Value
-	Vars      map[string]ast.Expr // lazy-evaluated package-level vars
-	VarCache  map[string]Value
-}
-
-// NewPackageEnv indexes all functions, methods, structs, imports, and constants
-// across a package's non-test AST files.
-func NewPackageEnv(pkgName string, files []*ast.File) *PackageEnv {
-	env := &PackageEnv{
-		PkgName:  pkgName,
-		Funcs:    make(map[string]*ast.FuncDecl),
-		Methods:  make(map[string]map[string]*ast.FuncDecl),
-		Structs:  make(map[string][]string),
-		Imports:  make(map[string]string),
-		Consts:   make(map[string]Value),
-		Vars:     make(map[string]ast.Expr),
-		VarCache: make(map[string]Value),
-	}
-
-	var constDecls []*ast.GenDecl
-	for _, f := range files {
-		if f == nil {
-			continue
-		}
-		if env.PkgName == "" && f.Name != nil {
-			env.PkgName = f.Name.Name
-		}
-		for _, imp := range f.Imports {
-			p, err := strconv.Unquote(imp.Path.Value)
-			if err != nil {
-				continue
-			}
-			alias := path.Base(p)
-			if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
-				alias = imp.Name.Name
-			}
-			env.Imports[alias] = p
-		}
-		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Body == nil || d.Name == nil {
-					continue
-				}
-				if d.Recv == nil || len(d.Recv.List) == 0 {
-					env.Funcs[d.Name.Name] = d
-				} else {
-					rt := baseTypeName(d.Recv.List[0].Type)
-					if rt != "" {
-						if env.Methods[rt] == nil {
-							env.Methods[rt] = make(map[string]*ast.FuncDecl)
-						}
-						env.Methods[rt][d.Name.Name] = d
-					}
-				}
-			case *ast.GenDecl:
-				switch d.Tok {
-				case token.TYPE:
-					for _, sp := range d.Specs {
-						ts, ok := sp.(*ast.TypeSpec)
-						if !ok {
-							continue
-						}
-						if st, ok := ts.Type.(*ast.StructType); ok && st.Fields != nil {
-							var fields []string
-							for _, fld := range st.Fields.List {
-								for _, nm := range fld.Names {
-									fields = append(fields, nm.Name)
-								}
-							}
-							env.Structs[ts.Name.Name] = fields
-						}
-					}
-				case token.CONST:
-					constDecls = append(constDecls, d)
-				case token.VAR:
-					for _, sp := range d.Specs {
-						vs, ok := sp.(*ast.ValueSpec)
-						if !ok {
-							continue
-						}
-						for i, nm := range vs.Names {
-							if i < len(vs.Values) {
-								env.Vars[nm.Name] = vs.Values[i]
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Evaluate package-level consts (including iota).
-	ev := newEvaluator(env, DefaultOptions())
-	for _, cd := range constDecls {
-		var prevExprs []ast.Expr
-		for iotaVal, sp := range cd.Specs {
-			vs, ok := sp.(*ast.ValueSpec)
-			if !ok {
-				continue
-			}
-			exprs := vs.Values
-			if len(exprs) == 0 {
-				exprs = prevExprs
-			} else {
-				prevExprs = exprs
-			}
-			ev.pushScope()
-			ev.define("iota", intVal(int64(iotaVal)))
-			for i, nm := range vs.Names {
-				if nm.Name == "_" {
-					continue
-				}
-				if i < len(exprs) {
-					if v, err := ev.evalExpr(exprs[i]); err == nil {
-						env.Consts[nm.Name] = v
-					}
-				}
-			}
-			ev.popScope()
-		}
-	}
-
-	return env
-}
 
 type ctrlKind uint8
 
@@ -163,6 +28,12 @@ type evaluator struct {
 	depth    int
 	maxDepth int
 	scopes   []map[string]*Value
+	defers   [][]deferEntry
+}
+
+type deferEntry struct {
+	call   *ast.CallExpr
+	scopes []map[string]*Value
 }
 
 func newEvaluator(env *PackageEnv, opts Options) *evaluator {
@@ -266,9 +137,11 @@ func (e *evaluator) callFuncDecl(fn *ast.FuncDecl, recv *Value, args []Value) ([
 
 	savedScopes := e.scopes
 	e.scopes = []map[string]*Value{make(map[string]*Value)}
+	e.defers = append(e.defers, nil)
 	e.depth++
 	defer func() {
 		e.depth--
+		e.defers = e.defers[:len(e.defers)-1]
 		e.scopes = savedScopes
 	}()
 
@@ -332,16 +205,15 @@ func (e *evaluator) callFuncDecl(fn *ast.FuncDecl, recv *Value, args []Value) ([
 	if err != nil {
 		return nil, err
 	}
-	if fc.kind == ctrlReturn {
-		if len(fc.values) == 0 && len(namedReturns) > 0 {
-			out := make([]Value, len(namedReturns))
-			for i, nm := range namedReturns {
-				v, _ := e.lookup(nm)
-				out[i] = v
+	if fc.kind == ctrlReturn && len(fc.values) > 0 && len(namedReturns) > 0 {
+		for i, nm := range namedReturns {
+			if i < len(fc.values) {
+				_ = e.assign(nm, fc.values[i])
 			}
-			return out, nil
 		}
-		return fc.values, nil
+	}
+	if derr := e.runDefers(); derr != nil {
+		return nil, derr
 	}
 	if len(namedReturns) > 0 {
 		out := make([]Value, len(namedReturns))
@@ -351,7 +223,110 @@ func (e *evaluator) callFuncDecl(fn *ast.FuncDecl, recv *Value, args []Value) ([
 		}
 		return out, nil
 	}
+	if fc.kind == ctrlReturn {
+		return fc.values, nil
+	}
 	return nil, nil
+}
+
+func (e *evaluator) callFuncLit(fv *funcVal, args []Value) ([]Value, error) {
+	if err := e.burn(); err != nil {
+		return nil, err
+	}
+	if e.depth >= e.maxDepth {
+		return nil, errFallback{reason: "max recursion depth exceeded"}
+	}
+	if fv == nil || fv.lit == nil || fv.lit.Body == nil {
+		return nil, errFallback{reason: "nil closure"}
+	}
+	savedScopes := e.scopes
+	callScopes := make([]map[string]*Value, len(fv.captured)+1)
+	copy(callScopes, fv.captured)
+	callScopes[len(fv.captured)] = make(map[string]*Value)
+	e.scopes = callScopes
+	e.defers = append(e.defers, nil)
+	e.depth++
+	defer func() {
+		e.depth--
+		e.defers = e.defers[:len(e.defers)-1]
+		e.scopes = savedScopes
+	}()
+
+	var paramNames []string
+	if fv.lit.Type.Params != nil {
+		for _, fld := range fv.lit.Type.Params.List {
+			if len(fld.Names) == 0 {
+				paramNames = append(paramNames, "_")
+			} else {
+				for _, nm := range fld.Names {
+					paramNames = append(paramNames, nm.Name)
+				}
+			}
+		}
+	}
+	if len(args) != len(paramNames) {
+		return nil, errFallback{reason: "closure arg count mismatch"}
+	}
+	for i, nm := range paramNames {
+		e.define(nm, args[i])
+	}
+
+	var namedReturns []string
+	if fv.lit.Type.Results != nil {
+		for _, fld := range fv.lit.Type.Results.List {
+			z := e.zeroForTypeExpr(fld.Type)
+			for _, nm := range fld.Names {
+				namedReturns = append(namedReturns, nm.Name)
+				e.define(nm.Name, z)
+			}
+		}
+	}
+
+	fc, err := e.execBlock(fv.lit.Body)
+	if err != nil {
+		return nil, err
+	}
+	if fc.kind == ctrlReturn && len(fc.values) > 0 && len(namedReturns) > 0 {
+		for i, nm := range namedReturns {
+			if i < len(fc.values) {
+				_ = e.assign(nm, fc.values[i])
+			}
+		}
+	}
+	if derr := e.runDefers(); derr != nil {
+		return nil, derr
+	}
+	if len(namedReturns) > 0 {
+		out := make([]Value, len(namedReturns))
+		for i, nm := range namedReturns {
+			v, _ := e.lookup(nm)
+			out[i] = v
+		}
+		return out, nil
+	}
+	if fc.kind == ctrlReturn {
+		return fc.values, nil
+	}
+	return nil, nil
+}
+
+func (e *evaluator) runDefers() error {
+	if len(e.defers) == 0 {
+		return nil
+	}
+	frameDefers := e.defers[len(e.defers)-1]
+	e.defers[len(e.defers)-1] = nil
+	for i := len(frameDefers) - 1; i >= 0; i-- {
+		d := frameDefers[i]
+		saved := e.scopes
+		e.scopes = d.scopes
+		_, err := e.evalCall(d.call)
+		e.scopes = saved
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *evaluator) execBlock(blk *ast.BlockStmt) (flowCtrl, error) {
@@ -537,6 +512,17 @@ func (e *evaluator) execStmt(stmt ast.Stmt) (flowCtrl, error) {
 
 	case *ast.SwitchStmt:
 		return e.execSwitch(s)
+
+	case *ast.DeferStmt:
+		if len(e.defers) > 0 {
+			snap := make([]map[string]*Value, len(e.scopes))
+			copy(snap, e.scopes)
+			e.defers[len(e.defers)-1] = append(e.defers[len(e.defers)-1], deferEntry{
+				call:   s.Call,
+				scopes: snap,
+			})
+		}
+		return flowCtrl{}, nil
 
 	case *ast.BranchStmt:
 		if s.Label != nil {
