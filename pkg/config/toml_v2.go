@@ -62,6 +62,12 @@ func applyV2SectionKey(cfg *Config, section string, st *v2ParseState, key, val s
 		return true, applyReportKey(&cfg.Report, key, val, lineNum)
 	case "verify":
 		return true, applyVerifyKey(&cfg.Verify, key, val, lineNum)
+	case "suppress":
+		return true, applySuppressKey(&cfg.Suppress, key, val, lineNum)
+	case "workspace":
+		return true, applyWorkspaceKey(&cfg.Workspace, key, val, lineNum)
+	case "lsp":
+		return true, applyLSPKey(&cfg.LSP, key, val, lineNum)
 	default:
 		return false, nil
 	}
@@ -692,6 +698,96 @@ func applyVerifyKey(v *VerifyConfig, key, val string, lineNum int) error {
 		v.RunTests = b
 	default:
 		return unknownKeyErr(lineNum, "verify", key, []string{"stages", "fail_fast", "require_clean_git", "write_stamp", "stamp_path", "run_auto_test", "run_tests"})
+	}
+	return nil
+}
+
+func applySuppressKey(s *SuppressConfig, key, val string, lineNum int) error {
+	switch key {
+	case "require_reason":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: suppress.require_reason: %w", lineNum, err)
+		}
+		s.RequireReason = b
+	case "forbid_rules":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: suppress.forbid_rules: %w", lineNum, err)
+		}
+		s.ForbidRules = arr
+	case "max_per_file":
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil {
+			return fmt.Errorf("line %d: suppress.max_per_file: %w", lineNum, err)
+		}
+		s.MaxPerFile = n
+	case "report_unused":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: suppress.report_unused: %w", lineNum, err)
+		}
+		s.ReportUnused = b
+	default:
+		return unknownKeyErr(lineNum, "suppress", key, []string{"require_reason", "forbid_rules", "max_per_file", "report_unused"})
+	}
+	return nil
+}
+
+func applyWorkspaceKey(w *WorkspaceConfig, key, val string, lineNum int) error {
+	switch key {
+	case "members":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: workspace.members: %w", lineNum, err)
+		}
+		w.Members = arr
+	case "shared_cache":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: workspace.shared_cache: %w", lineNum, err)
+		}
+		w.SharedCache = b
+	case "fail_fast_repo":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: workspace.fail_fast_repo: %w", lineNum, err)
+		}
+		w.FailFastRepo = b
+	default:
+		return unknownKeyErr(lineNum, "workspace", key, []string{"members", "shared_cache", "fail_fast_repo"})
+	}
+	return nil
+}
+
+func applyLSPKey(l *LSPConfig, key, val string, lineNum int) error {
+	switch key {
+	case "debounce_ms":
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil {
+			return fmt.Errorf("line %d: lsp.debounce_ms: %w", lineNum, err)
+		}
+		l.DebounceMS = n
+	case "hover_proofs":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: lsp.hover_proofs: %w", lineNum, err)
+		}
+		l.HoverProofs = b
+	case "code_actions":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: lsp.code_actions: %w", lineNum, err)
+		}
+		l.CodeActions = b
+	case "inlay_contracts":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("line %d: lsp.inlay_contracts: %w", lineNum, err)
+		}
+		l.InlayContracts = b
+	default:
+		return unknownKeyErr(lineNum, "lsp", key, []string{"debounce_ms", "hover_proofs", "code_actions", "inlay_contracts"})
 	}
 	return nil
 }

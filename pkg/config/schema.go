@@ -243,6 +243,35 @@ func JSONSchema() []byte {
         "run_tests": { "type": "boolean" }
       }
     },
+    "suppress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "require_reason": { "type": "boolean" },
+        "forbid_rules": { "$ref": "#/$defs/stringArray" },
+        "max_per_file": { "type": "integer", "minimum": 0 },
+        "report_unused": { "type": "boolean" }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "members": { "$ref": "#/$defs/stringArray" },
+        "shared_cache": { "type": "boolean" },
+        "fail_fast_repo": { "type": "boolean" }
+      }
+    },
+    "lsp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "debounce_ms": { "type": "integer", "minimum": 0 },
+        "hover_proofs": { "type": "boolean" },
+        "code_actions": { "type": "boolean" },
+        "inlay_contracts": { "type": "boolean" }
+      }
+    },
     "git": { "type": "object" },
     "lineguard": { "type": "object" },
     "secrets": { "type": "object" },

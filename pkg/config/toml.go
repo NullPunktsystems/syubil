@@ -20,6 +20,7 @@ var knownSections = []string{
 	"secrets", "arch", "baseline", "binary_audit",
 	"autotest", "perf", "prover", "deviance", "typestate", "taint",
 	"diff", "fuzz", "mutate", "report", "verify",
+	"suppress", "workspace", "lsp",
 }
 
 var knownArrayTables = []string{

@@ -266,3 +266,36 @@ func DefaultVerifyConfig() VerifyConfig {
 		RunTests:    true,
 	}
 }
+
+// WorkspaceConfig configures multi-module / monorepo workspace execution.
+type WorkspaceConfig struct {
+	Members      []string `json:"members,omitempty"`
+	SharedCache  bool     `json:"shared_cache"`
+	FailFastRepo bool     `json:"fail_fast_repo"`
+}
+
+// DefaultWorkspaceConfig returns sensible defaults for [workspace].
+func DefaultWorkspaceConfig() WorkspaceConfig {
+	return WorkspaceConfig{
+		SharedCache:  true,
+		FailFastRepo: false,
+	}
+}
+
+// LSPConfig configures `syubil lsp` editor language server behavior.
+type LSPConfig struct {
+	DebounceMS     int  `json:"debounce_ms"`
+	HoverProofs    bool `json:"hover_proofs"`
+	CodeActions    bool `json:"code_actions"`
+	InlayContracts bool `json:"inlay_contracts"`
+}
+
+// DefaultLSPConfig returns sensible defaults for [lsp].
+func DefaultLSPConfig() LSPConfig {
+	return LSPConfig{
+		DebounceMS:     150,
+		HoverProofs:    true,
+		CodeActions:    true,
+		InlayContracts: true,
+	}
+}

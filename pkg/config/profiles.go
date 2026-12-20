@@ -136,6 +136,9 @@ func ForProfile(profile string) (*Config, error) {
 		Mutate:    DefaultMutateConfig(),
 		Report:    DefaultReportConfig(),
 		Verify:    DefaultVerifyConfig(),
+		Suppress:  DefaultSuppressConfig(),
+		Workspace: DefaultWorkspaceConfig(),
+		LSP:       DefaultLSPConfig(),
 	}
 
 	switch name {

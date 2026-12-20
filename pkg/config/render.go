@@ -104,6 +104,21 @@ func (c *Config) FormatTOML() string {
 		formatTOMLStringSlice(c.Verify.Stages), c.Verify.FailFast, c.Verify.RequireCleanGit,
 		c.Verify.WriteStamp, c.Verify.RunAutoTest, c.Verify.RunTests)
 
+	fmt.Fprintf(&b, "\n[suppress]\nrequire_reason = %t\nmax_per_file = %d\nreport_unused = %t\n",
+		c.Suppress.RequireReason, c.Suppress.MaxPerFile, c.Suppress.ReportUnused)
+	if len(c.Suppress.ForbidRules) > 0 {
+		fmt.Fprintf(&b, "forbid_rules = %s\n", formatTOMLStringSlice(c.Suppress.ForbidRules))
+	}
+
+	fmt.Fprintf(&b, "\n[workspace]\nshared_cache = %t\nfail_fast_repo = %t\n",
+		c.Workspace.SharedCache, c.Workspace.FailFastRepo)
+	if len(c.Workspace.Members) > 0 {
+		fmt.Fprintf(&b, "members = %s\n", formatTOMLStringSlice(c.Workspace.Members))
+	}
+
+	fmt.Fprintf(&b, "\n[lsp]\ndebounce_ms = %d\nhover_proofs = %t\ncode_actions = %t\ninlay_contracts = %t\n",
+		c.LSP.DebounceMS, c.LSP.HoverProofs, c.LSP.CodeActions, c.LSP.InlayContracts)
+
 	b.WriteString("\n[rules]\n")
 	ruleKeys := make([]string, 0, len(c.Rules))
 	for k := range c.Rules {

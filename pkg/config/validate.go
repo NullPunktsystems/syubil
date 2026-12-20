@@ -233,6 +233,20 @@ func (c *Config) validate(strict bool) []ValidationIssue {
 	if c.Report.MaxFindings < 0 {
 		add("report.max_findings", fmt.Sprintf("must be >= 0, got %d", c.Report.MaxFindings), "")
 	}
+	if c.Suppress.MaxPerFile < 0 {
+		add("suppress.max_per_file", fmt.Sprintf("must be >= 0, got %d", c.Suppress.MaxPerFile), "")
+	}
+	if strict {
+		for i, r := range c.Suppress.ForbidRules {
+			up := strings.ToUpper(strings.TrimSpace(r))
+			if _, ok := knownRuleSet[up]; !ok {
+				add(fmt.Sprintf("suppress.forbid_rules[%d]", i), fmt.Sprintf("unknown rule ID %q", r), suggestClosest(up, AllRuleIDs, 3))
+			}
+		}
+	}
+	if c.LSP.DebounceMS < 0 {
+		add("lsp.debounce_ms", fmt.Sprintf("must be >= 0, got %d", c.LSP.DebounceMS), "")
+	}
 	if strict {
 		validStages := []string{"check", "policy", "autotest", "test", "diff", "binary", "git", "external"}
 		for i, st := range c.Verify.Stages {

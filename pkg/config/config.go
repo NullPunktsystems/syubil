@@ -238,6 +238,9 @@ type Config struct {
 	Mutate    MutateConfig    `json:"mutate"`
 	Report    ReportConfig    `json:"report"`
 	Verify    VerifyConfig    `json:"verify"`
+	Suppress  SuppressConfig  `json:"suppress"`
+	Workspace WorkspaceConfig `json:"workspace"`
+	LSP       LSPConfig       `json:"lsp"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -441,6 +444,8 @@ func (c *Config) ConfigHash() string {
 	cp.Autotest.ExcludePaths = sortedCopy(c.Autotest.ExcludePaths)
 	cp.Mutate.Operators = sortedCopy(c.Mutate.Operators)
 	cp.Mutate.ExcludePaths = sortedCopy(c.Mutate.ExcludePaths)
+	cp.Suppress.ForbidRules = sortedCopy(c.Suppress.ForbidRules)
+	cp.Workspace.Members = sortedCopy(c.Workspace.Members)
 	if len(c.Rules) > 0 {
 		cp.Rules = make(map[string]RuleConfig, len(c.Rules))
 		for k, v := range c.Rules {

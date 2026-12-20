@@ -247,7 +247,7 @@ func formatSetValueForField(key, raw string) string {
 	case "exclude", "exclude_paths", "ignore_funcs", "ignore_symbols", "tags",
 		"sources", "sinks", "sanitizers", "operators", "stages", "extensions",
 		"protected_branches", "protected_path_patterns", "allowlist_paths", "disabled_rules",
-		"allowed_replaces":
+		"allowed_replaces", "forbid_rules", "members":
 		parts := strings.Split(raw, ",")
 		quoted := make([]string, 0, len(parts))
 		for _, p := range parts {
