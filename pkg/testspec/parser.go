@@ -22,6 +22,8 @@ var directivePrefixes = []struct {
 	{"//syubil:state_machine", KindStateMachine},
 	{"//syubil:roundtrip", KindRoundTrip},
 	{"//syubil:idempotent", KindIdempotent},
+	{"//syubil:scenario", KindScenario},
+	{"//syubil:method", KindMethod},
 	{"//syubil:table", KindTable},
 	{"//syubil:case", KindCase},
 	{"//syubil:prop", KindProp},
@@ -91,6 +93,10 @@ func ParseDirectiveLine(line string) (Directive, bool, error) {
 		dir.Idempotent, err = parseIdempotentSpec(body)
 	case KindStateMachine:
 		dir.StateMachine, err = parseStateMachineSpec(body)
+	case KindScenario:
+		dir.Scenario, err = parseScenarioSpec(body)
+	case KindMethod:
+		dir.Case, err = parseCaseSpec(body)
 	}
 	if err != nil {
 		return Directive{}, true, Diagnostic{

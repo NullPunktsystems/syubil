@@ -226,6 +226,11 @@ func (e *evaluator) evalExpr(expr ast.Expr) (Value, error) {
 			if fv, ok := recv.st.fields[x.Sel.Name]; ok {
 				return fv, nil
 			}
+			if ftypes := e.env.StructFieldTypes[recv.st.typeName]; ftypes != nil {
+				if ft, ok := ftypes[x.Sel.Name]; ok {
+					return e.zeroForTypeExpr(ft), nil
+				}
+			}
 			return nilVal(), nil
 		}
 		return Value{}, errFallback{reason: "unsupported selector " + x.Sel.Name}

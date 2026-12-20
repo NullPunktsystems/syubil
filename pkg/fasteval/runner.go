@@ -95,8 +95,10 @@ func EvalDirective(env *PackageEnv, dir testspec.Directive, opts Options) CaseRe
 	res := CaseResult{Directive: dir}
 
 	switch dir.Kind {
-	case testspec.KindCase:
+	case testspec.KindCase, testspec.KindMethod:
 		res = evalCaseDirective(env, dir, opts)
+	case testspec.KindScenario:
+		res = evalScenarioDirective(env, dir, opts)
 	case testspec.KindErrorCase:
 		res = evalErrorCaseDirective(env, dir, opts)
 	case testspec.KindTable:
@@ -145,6 +147,46 @@ func classifyErr(dir testspec.Directive, err error, cases int) CaseResult {
 		FallbackReason: err.Error(),
 		CasesRun:       cases,
 	}
+}
+
+func evalScenarioDirective(env *PackageEnv, dir testspec.Directive, opts Options) CaseResult {
+	sc := dir.Scenario
+	if sc == nil || len(sc.Steps) == 0 {
+		return CaseResult{Status: StatusFallback, FallbackReason: "missing scenario steps"}
+	}
+	ev := newEvaluator(env, opts)
+	assertsRun := 0
+	for i, step := range sc.Steps {
+		if step.IsAssert {
+			assertsRun++
+			v, err := ev.evalExpr(step.Expr)
+			if err != nil {
+				return classifyErr(dir, err, assertsRun)
+			}
+			if v.kind != vkBool {
+				return CaseResult{
+					Status:   StatusFail,
+					Message:  fmt.Sprintf("scenario %q step %d assert %q did not return bool (got %s)", sc.Name, i+1, step.Raw, formatValue(v)),
+					CasesRun: assertsRun,
+				}
+			}
+			if !v.b {
+				return CaseResult{
+					Status:   StatusFail,
+					Message:  fmt.Sprintf("scenario %q step %d assertion failed: %s", sc.Name, i+1, step.Raw),
+					CasesRun: assertsRun,
+				}
+			}
+			continue
+		}
+		if _, err := ev.execStmt(step.Stmt); err != nil {
+			return classifyErr(dir, err, max(1, assertsRun))
+		}
+	}
+	if assertsRun == 0 {
+		assertsRun = 1
+	}
+	return CaseResult{Status: StatusPass, CasesRun: assertsRun}
 }
 
 func evalCaseDirective(env *PackageEnv, dir testspec.Directive, opts Options) CaseResult {

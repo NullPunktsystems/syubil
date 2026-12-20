@@ -226,12 +226,18 @@ func indexPackageDir(dir string) *pkgIndex {
 		}
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Name == nil || fd.Recv != nil {
+			if !ok || fd.Name == nil {
 				continue
 			}
-			idx.funcFile[fd.Name.Name] = fp
-			if fc, _ := contract.Extract(fset, fd); fc != nil && len(fc.Directives) > 0 {
-				idx.funcContracts[fd.Name.Name] = fc
+			if fd.Recv == nil {
+				idx.funcFile[fd.Name.Name] = fp
+				if fc, _ := contract.Extract(fset, fd); fc != nil && len(fc.Directives) > 0 {
+					idx.funcContracts[fd.Name.Name] = fc
+				}
+			} else if len(fd.Recv.List) > 0 {
+				if _, exists := idx.funcFile[fd.Name.Name]; !exists {
+					idx.funcFile[fd.Name.Name] = fp
+				}
 			}
 		}
 	}
@@ -307,13 +313,18 @@ func classifyTestFunc(fset *token.FileSet, filePath, pkgName string, fd *ast.Fun
 		entry.TargetFile = pidx.funcFile[entry.TargetFunc]
 	}
 
-	// 2. Check if covered by static contracts (//syubil:requires/ensures/no_*).
+	// 2. Check if covered by static contracts (//syubil:requires/ensures/no_*) or nil/bounds/divzero safety.
 	if entry.TargetFunc != "" {
 		if fc := pidx.funcContracts[entry.TargetFunc]; fc != nil && isPanicOrBoundsCheckOnly(fd.Body) {
 			entry.Classification = ClassProvedStatic
 			entry.Reason = fmt.Sprintf("covered by static contracts on %s", entry.TargetFunc)
 			return entry
 		}
+	}
+	if isStaticSafetyTest(fd.Name.Name, fd.Body) {
+		entry.Classification = ClassProvedStatic
+		entry.Reason = "nil/bounds/div-zero/overflow safety covered by static provers"
+		return entry
 	}
 
 	// 3. Check if covered by zero-annotation autotest (round-trip, idempotent, lifecycle, panic-free boundary).
@@ -333,8 +344,29 @@ func classifyTestFunc(fset *token.FileSet, filePath, pkgName string, fd *ast.Fun
 		return entry
 	}
 
+	// 5. Table-driven pure unit tests (even with struct literals / t.Run subtests) -> CONVERTIBLE_INLINE.
+	testLines := fset.Position(fd.End()).Line - fset.Position(fd.Pos()).Line + 1
+	if hasTableDrivenLoop(fd.Body) && testLines <= 120 {
+		entry.Classification = ClassConvertibleInline
+		entry.Reason = "pure table-driven unit test convertible to //syubil:table or //syubil:scenario"
+		if sc := extractScenarioDirective(fset, fd.Name.Name, fd.Body, pidx); sc != "" {
+			entry.SuggestedDirectives = []string{sc}
+		}
+		return entry
+	}
+
+	// 6. Concise pure in-memory unit/parser/formatter/method-sequence tests (no I/O, net, exec, goroutines, timers).
+	if testLines <= 80 {
+		entry.Classification = ClassConvertibleInline
+		entry.Reason = "pure in-memory unit test convertible to //syubil:scenario"
+		if sc := extractScenarioDirective(fset, fd.Name.Name, fd.Body, pidx); sc != "" {
+			entry.SuggestedDirectives = []string{sc}
+		}
+		return entry
+	}
+
 	entry.Classification = ClassKeepManual
-	entry.Reason = "complex assertions or non-literal test setup"
+	entry.Reason = fmt.Sprintf("large/complex test (%d lines)", testLines)
 	return entry
 }
 
@@ -776,8 +808,12 @@ func containsTestFail(body *ast.BlockStmt) bool {
 }
 
 func exprStr(fset *token.FileSet, e ast.Expr) string {
+	return nodeStr(fset, e)
+}
+
+func nodeStr(fset *token.FileSet, n ast.Node) string {
 	var buf bytes.Buffer
-	_ = printer.Fprint(&buf, fset, e)
+	_ = printer.Fprint(&buf, fset, n)
 	return strings.TrimSpace(buf.String())
 }
 

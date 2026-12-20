@@ -175,6 +175,28 @@ func TestParseDirectiveLine(t *testing.T) {
 			},
 		},
 		{
+			name:     "scenario stateful sequence",
+			line:     `//syubil:scenario add_items: s := NewStack(); s.Push(1); s.Push(2); assert s.Len() == 2`,
+			wantOK:   true,
+			wantKind: KindScenario,
+			check: func(t *testing.T, d Directive) {
+				if d.Scenario == nil || d.Scenario.Name != "add_items" || len(d.Scenario.Steps) != 4 || !d.Scenario.Steps[3].IsAssert {
+					t.Fatalf("unexpected scenario: %+v", d.Scenario)
+				}
+			},
+		},
+		{
+			name:     "method receiver case",
+			line:     `//syubil:method Counter{N: 5}.Add(3) == 8`,
+			wantOK:   true,
+			wantKind: KindMethod,
+			check: func(t *testing.T, d Directive) {
+				if d.Case == nil || d.Case.LHS != "Counter{N: 5}.Add(3)" || d.Case.RHS != "8" {
+					t.Fatalf("unexpected method case: %+v", d.Case)
+				}
+			},
+		},
+		{
 			name:    "invalid empty case",
 			line:    `//syubil:case   `,
 			wantOK:  true,

@@ -28,6 +28,8 @@ const (
 	KindRoundTrip    Kind = "roundtrip"
 	KindIdempotent   Kind = "idempotent"
 	KindStateMachine Kind = "state_machine"
+	KindScenario     Kind = "scenario"
+	KindMethod       Kind = "method"
 )
 
 // Directive is a single parsed //syubil:<kind> inline test directive.
@@ -46,6 +48,21 @@ type Directive struct {
 	RoundTrip    *RoundTripSpec    `json:"roundtrip,omitempty"`
 	Idempotent   *IdempotentSpec   `json:"idempotent,omitempty"`
 	StateMachine *StateMachineSpec `json:"state_machine,omitempty"`
+	Scenario     *ScenarioSpec     `json:"scenario,omitempty"`
+}
+
+// ScenarioStep is either a Go statement or an `assert <expr>` check inside a //syubil:scenario.
+type ScenarioStep struct {
+	Raw      string   `json:"raw"`
+	IsAssert bool     `json:"is_assert,omitempty"`
+	Stmt     ast.Stmt `json:"-"`
+	Expr     ast.Expr `json:"-"`
+}
+
+// ScenarioSpec represents `//syubil:scenario <name>: s := NewX(); s.Add(1); assert s.Len() == 1`.
+type ScenarioSpec struct {
+	Name  string         `json:"name"`
+	Steps []ScenarioStep `json:"steps"`
 }
 
 // CaseSpec represents `//syubil:case <lhs> <op> <rhs>` or a boolean assertion `//syubil:case <expr>`.

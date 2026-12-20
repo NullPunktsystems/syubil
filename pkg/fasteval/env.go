@@ -14,7 +14,8 @@ type PackageEnv struct {
 	PkgName   string
 	Funcs     map[string]*ast.FuncDecl
 	Methods   map[string]map[string]*ast.FuncDecl // recvType -> methodName -> decl
-	Structs   map[string][]string                 // structName -> field names in order
+	Structs          map[string][]string            // structName -> field names in order
+	StructFieldTypes map[string]map[string]ast.Expr // structName -> fieldName -> type expr
 	Imports   map[string]string                   // alias -> import path
 	Consts    map[string]Value
 	Vars      map[string]ast.Expr // lazy-evaluated package-level vars
@@ -28,7 +29,8 @@ func NewPackageEnv(pkgName string, files []*ast.File) *PackageEnv {
 		PkgName:  pkgName,
 		Funcs:    make(map[string]*ast.FuncDecl),
 		Methods:  make(map[string]map[string]*ast.FuncDecl),
-		Structs:  make(map[string][]string),
+		Structs:          make(map[string][]string),
+		StructFieldTypes: make(map[string]map[string]ast.Expr),
 		Imports:  make(map[string]string),
 		Consts:   make(map[string]Value),
 		Vars:     make(map[string]ast.Expr),
@@ -81,12 +83,15 @@ func NewPackageEnv(pkgName string, files []*ast.File) *PackageEnv {
 						}
 						if st, ok := ts.Type.(*ast.StructType); ok && st.Fields != nil {
 							var fields []string
+							ftypes := make(map[string]ast.Expr)
 							for _, fld := range st.Fields.List {
 								for _, nm := range fld.Names {
 									fields = append(fields, nm.Name)
+									ftypes[nm.Name] = fld.Type
 								}
 							}
 							env.Structs[ts.Name.Name] = fields
+							env.StructFieldTypes[ts.Name.Name] = ftypes
 						}
 					}
 				case token.CONST:

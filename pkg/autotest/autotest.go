@@ -677,40 +677,7 @@ func synthesizeTestFile(
 	}
 
 	// Emit fallback inline directives that fasteval deferred to compiled execution.
-	for _, d := range fallbackSpecs {
-		switch d.Kind {
-		case testspec.KindCase:
-			if d.Case != nil && d.Case.Op != "" && len(d.Case.RHSExprs) == 1 {
-				usesReflect = true
-				totalCases++
-				calls.WriteString(fmt.Sprintf("\trunGuard(%q, %q, \"inline_spec\", %q, func() { got := %s; want := %s; if !reflect.DeepEqual(got, want) { addFail(%q, %q, \"inline_spec\", fmt.Sprintf(\"got %%#v want %%#v\", got, want), %q) } })\n",
-					pkgName, d.FuncName, d.Raw, d.Case.LHS, d.Case.RHS, pkgName, d.FuncName, d.Raw))
-			}
-		case testspec.KindErrorCase:
-			if d.ErrorCase != nil {
-				totalCases++
-				if d.ErrorCase.Contains != "" {
-					usesStrings = true
-					calls.WriteString(fmt.Sprintf("\trunGuard(%q, %q, \"inline_spec\", %q, func() { _, err := %s; if err == nil || !strings.Contains(err.Error(), %q) { addFail(%q, %q, \"inline_spec\", fmt.Sprintf(\"expected error containing %%q, got %%v\", %q, err), %q) } })\n",
-						pkgName, d.FuncName, d.Raw, d.ErrorCase.Call, d.ErrorCase.Contains, pkgName, d.FuncName, d.ErrorCase.Contains, d.Raw))
-				} else {
-					calls.WriteString(fmt.Sprintf("\trunGuard(%q, %q, \"inline_spec\", %q, func() { _, err := %s; if err == nil { addFail(%q, %q, \"inline_spec\", \"expected non-nil error\", %q) } })\n",
-						pkgName, d.FuncName, d.Raw, d.ErrorCase.Call, pkgName, d.FuncName, d.Raw))
-				}
-			}
-		case testspec.KindStateMachine:
-			if d.StateMachine != nil {
-				totalCases++
-				var seq strings.Builder
-				seq.WriteString(fmt.Sprintf("sm := %s(); ", d.StateMachine.Constructor))
-				for _, m := range d.StateMachine.Methods {
-					seq.WriteString(fmt.Sprintf("sm.%s(); ", m))
-				}
-				calls.WriteString(fmt.Sprintf("\trunGuard(%q, %q, \"lifecycle\", %q, func() { %s })\n",
-					pkgName, d.StateMachine.Constructor, d.Raw, seq.String()))
-			}
-		}
-	}
+	totalCases += emitFallbackSpecs(&calls, pkgName, fallbackSpecs, &usesReflect, &usesStrings)
 
 	var out strings.Builder
 	out.WriteString(fmt.Sprintf("package %s\n\nimport (\n\t\"encoding/json\"\n\t\"fmt\"\n", pkgName))

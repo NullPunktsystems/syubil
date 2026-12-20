@@ -230,3 +230,35 @@ func RoundQuote(s string) string {
 		t.Fatalf("expected 6 passes, got passed=%d failed=%d fallbacks=%d", rep.Passed, rep.Failed, rep.Fallbacks)
 	}
 }
+
+func TestFastEvalScenarioAndMethod(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	src := `package stateful
+
+type Counter struct {
+	N int
+}
+
+//syubil:scenario inc_twice: c := NewCounter(); c.Inc(); c.Inc(); assert c.Value() == 2
+//syubil:scenario inc_fail: c := NewCounter(); c.Inc(); assert c.Value() == 99
+func NewCounter() *Counter { return &Counter{} }
+
+//syubil:method Counter{N: 5}.Add(3) == 8
+func (c Counter) Add(x int) int { return c.N + x }
+func (c *Counter) Inc()         { c.N++ }
+func (c *Counter) Value() int   { return c.N }
+`
+	if err := os.WriteFile(filepath.Join(dir, "stateful.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := RunDir(dir, DefaultOptions())
+	if err != nil {
+		t.Fatalf("RunDir: %v", err)
+	}
+	if rep.Passed != 2 || rep.Failed != 1 || rep.Fallbacks != 0 {
+		t.Fatalf("expected 2 pass + 1 fail (inc_fail), got passed=%d failed=%d fallbacks=%d results=%+v",
+			rep.Passed, rep.Failed, rep.Fallbacks, rep.Results)
+	}
+}
