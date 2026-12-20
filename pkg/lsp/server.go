@@ -20,7 +20,7 @@ import (
 )
 
 // ServerVersion is reported in LSP initialize ServerInfo.
-const ServerVersion = "0.5.0"
+const ServerVersion = "0.10.0"
 
 type funcHoverInfo struct {
 	name      string
@@ -38,13 +38,14 @@ type stdCallInfo struct {
 }
 
 type documentState struct {
-	uri      string
-	path     string
-	version  int
-	text     string
-	report   *prover.Report
-	funcs    []funcHoverInfo
-	stdCalls []stdCallInfo
+	uri         string
+	path        string
+	version     int
+	text        string
+	report      *prover.Report
+	diagnostics []Diagnostic
+	funcs       []funcHoverInfo
+	stdCalls    []stdCallInfo
 }
 
 // Server is a stateful, zero-dependency JSON-RPC 2.0 LSP server for Syubil.
@@ -53,19 +54,33 @@ type Server struct {
 	out     io.Writer
 	writeMu sync.Mutex
 
+	cfg Config
+
 	mu          sync.Mutex
 	initialized bool
 	shutdown    bool
 	docs        map[string]*documentState
 }
 
-// NewServer constructs an LSP server reading from in and writing to out.
+// NewServer constructs an LSP server reading from in and writing to out
+// using DefaultConfig().
 func NewServer(in io.Reader, out io.Writer) *Server {
+	return NewServerWithConfig(in, out, DefaultConfig())
+}
+
+// NewServerWithConfig constructs an LSP server configured by cfg (`[lsp]`).
+func NewServerWithConfig(in io.Reader, out io.Writer, cfg Config) *Server {
 	return &Server{
 		in:   bufio.NewReader(in),
 		out:  out,
+		cfg:  cfg,
 		docs: make(map[string]*documentState),
 	}
+}
+
+// Config returns the active LSP server configuration.
+func (s *Server) Config() Config {
+	return s.cfg
 }
 
 // Serve runs the LSP message loop until EOF or an exit notification.
@@ -113,7 +128,9 @@ func (s *Server) handleMessage(req *RequestMessage) (bool, error) {
 					Change:    TextDocumentSyncFull,
 					Save:      &SaveOptions{IncludeText: true},
 				},
-				HoverProvider: true,
+				HoverProvider:      s.cfg.HoverProofs,
+				CodeActionProvider: s.cfg.CodeActions,
+				InlayHintProvider:  s.cfg.InlayContracts,
 			},
 			ServerInfo: &ServerInfo{
 				Name:    "syubil-lsp",
@@ -197,8 +214,25 @@ func (s *Server) handleMessage(req *RequestMessage) (bool, error) {
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return false, s.sendError(req.ID, -32602, "invalid hover params: "+err.Error())
 		}
+		if !s.cfg.HoverProofs {
+			return false, s.sendResult(req.ID, nil)
+		}
 		hover := s.computeHover(params.TextDocument.URI, params.Position)
 		return false, s.sendResult(req.ID, hover)
+
+	case "textDocument/codeAction":
+		var params CodeActionParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return false, s.sendError(req.ID, -32602, "invalid codeAction params: "+err.Error())
+		}
+		return false, s.sendResult(req.ID, s.computeCodeActions(params))
+
+	case "textDocument/inlayHint":
+		var params InlayHintParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return false, s.sendError(req.ID, -32602, "invalid inlayHint params: "+err.Error())
+		}
+		return false, s.sendResult(req.ID, s.computeInlayHints(params))
 
 	default:
 		// Ignore unknown notifications; return MethodNotFound for unknown requests.
@@ -230,6 +264,7 @@ func (s *Server) analyzeAndStore(uri string, version int, text string) []Diagnos
 		doc.funcs, doc.stdCalls = indexDocumentAST(path, text, rep)
 	}
 
+	doc.diagnostics = diags
 	s.mu.Lock()
 	s.docs[uri] = doc
 	s.mu.Unlock()
