@@ -11,6 +11,7 @@ import (
 
 	"github.com/NullPunktsystems/syubil/pkg/contract"
 	"github.com/NullPunktsystems/syubil/pkg/domain"
+	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/smt"
 	"github.com/NullPunktsystems/syubil/pkg/stdcontracts"
 )
@@ -51,14 +52,16 @@ type funcAnalyzer struct {
 	fc          *contract.FuncContract
 	fn          *ast.FuncDecl
 	summaries   map[string]*funcSummary
+	inferred    *infer.SummaryTable
 	paramNames  []string
 	resultNames []string
 	resultKinds []valueKind
 	findings    []Finding
 	checks      int
 	seenKeys    map[string]bool
-	linearFacts []smt.Constraint
-	intTypes    map[string]domain.IntType
+	linearFacts  []smt.Constraint
+	intTypes     map[string]domain.IntType
+	loopIterHint string
 }
 
 func (a *funcAnalyzer) addFinding(pos token.Pos, kind, msg, counterexample string) {
@@ -76,6 +79,13 @@ func (a *funcAnalyzer) addFinding(pos token.Pos, kind, msg, counterexample strin
 		return
 	}
 	a.seenKeys[key] = true
+	if a.loopIterHint != "" && !strings.Contains(counterexample, "iter") {
+		if counterexample == "" {
+			counterexample = a.loopIterHint
+		} else {
+			counterexample = a.loopIterHint + "; " + counterexample
+		}
+	}
 	a.findings = append(a.findings, Finding{
 		File:           file,
 		Line:           line,
@@ -429,6 +439,13 @@ func (a *funcAnalyzer) evalCall(st *domain.State, call *ast.CallExpr) evalResult
 		}
 	}
 
+	// Zero-annotation inferred inter-procedural summary in the same package.
+	if a.inferred != nil {
+		if infSum := a.inferred.LookupCall(call, nil); infSum != nil {
+			return a.evalInferredCall(st, call, infSum)
+		}
+	}
+
 	// Evaluate arguments anyway so checks inside argument expressions still run.
 	for _, arg := range call.Args {
 		a.evalExpr(st, arg)
@@ -518,46 +535,6 @@ func (a *funcAnalyzer) evalMathCall(st *domain.State, call *ast.CallExpr, name s
 		return evalResult{kind: valFloat, f: res}
 	}
 	return evalResult{kind: valFloat, f: domain.FloatTop()}
-}
-
-func (a *funcAnalyzer) evalStdlibCall(st *domain.State, call *ast.CallExpr, pkgName, funcName string) (evalResult, bool) {
-	sum, ok := stdcontracts.Lookup(pkgName, funcName)
-	if !ok {
-		return evalResult{}, false
-	}
-	argVals := make([]evalResult, len(call.Args))
-	for i, arg := range call.Args {
-		argVals[i] = a.evalExpr(st, arg)
-	}
-	switch sum.ReturnKind {
-	case stdcontracts.RetFloat:
-		fArgs := make([]domain.FloatInterval, len(argVals))
-		for i, av := range argVals {
-			fArgs[i] = av.asFloat()
-		}
-		if iv, ok := stdcontracts.ApplyToInterval(pkgName, funcName, fArgs...); ok {
-			return evalResult{kind: valFloat, f: iv}, true
-		}
-	case stdcontracts.RetInt:
-		iArgs := make([]domain.IntInterval, len(argVals))
-		for i, av := range argVals {
-			iArgs[i] = av.i
-		}
-		if iv, ok := stdcontracts.ApplyToIntInterval(pkgName, funcName, iArgs...); ok {
-			return evalResult{kind: valInt, i: iv}, true
-		}
-	case stdcontracts.RetError, stdcontracts.RetReader:
-		nArgs := make([]domain.Nullability, len(argVals))
-		for i, av := range argVals {
-			nArgs[i] = av.n
-		}
-		if nv, ok := stdcontracts.ApplyToNullability(pkgName, funcName, nArgs...); ok {
-			return evalResult{kind: valPtr, n: nv}, true
-		}
-	case stdcontracts.RetBool:
-		return evalResult{kind: valBool}, true
-	}
-	return evalResult{}, false
 }
 
 func (a *funcAnalyzer) evalInterprocCall(st *domain.State, call *ast.CallExpr, sum *funcSummary) evalResult {

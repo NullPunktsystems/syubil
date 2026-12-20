@@ -18,6 +18,7 @@ import (
 
 	"github.com/NullPunktsystems/syubil/pkg/cache"
 	"github.com/NullPunktsystems/syubil/pkg/contract"
+	"github.com/NullPunktsystems/syubil/pkg/infer"
 )
 
 // VerifySource parses, type-checks (best effort), and verifies all contracted
@@ -322,6 +323,7 @@ func verifyParsedFiles(fset *token.FileSet, pkgName, dir string, files []*ast.Fi
 	_, _ = conf.Check(pkgName, fset, files, info)
 
 	// Pass 1: Extract all contracts and build inter-procedural summaries.
+	inferredTable := infer.InferPackageSummaries(fset, pkgName, files)
 	type workItem struct {
 		fn    *ast.FuncDecl
 		fc    *contract.FuncContract
@@ -388,6 +390,7 @@ func verifyParsedFiles(fset *token.FileSet, pkgName, dir string, files []*ast.Fi
 			fc:          item.fc,
 			fn:          item.fn,
 			summaries:   summaries,
+			inferred:    inferredTable,
 			paramNames:  pNames,
 			resultNames: rNames,
 			resultKinds: rKinds,
