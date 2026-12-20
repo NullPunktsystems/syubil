@@ -148,10 +148,10 @@ func runV010PackageAnalyzers(
 	}
 
 	// SYUBIL037: Logic, symmetry, copy-paste, bitops & iota enum exhaustiveness.
-	if v010.logic.RuleEnabled(logiccheck.RuleLogicCheck) {
-		if files := filterSyn(fastparse.SynIf | fastparse.SynSwitch | fastparse.SynCompare | fastparse.SynStructDecl | fastparse.SynIota | fastparse.SynLoop); len(files) > 0 {
-			addFiltered(logiccheck.CheckFiles(fset, importPath, files, v010.logic))
-		}
+	// Always pass allAST so cross-file struct field usage (checkDeadStructFields)
+	// and self-assign/bitops/value-receiver mutations maintain 100% equivalence.
+	if v010.logic.RuleEnabled(logiccheck.RuleLogicCheck) && len(allAST) > 0 {
+		addFiltered(logiccheck.CheckFiles(fset, importPath, allAST, v010.logic))
 	}
 
 	// SYUBIL038: Universal typestate & protocol automaton.
@@ -170,7 +170,7 @@ func runV010PackageAnalyzers(
 
 	// SYUBIL040: CFG dataflow, shadowing & concurrency anomalies.
 	if v010.stateflow.RuleEnabled(stateflow.RuleStateflow) {
-		if files := filterSyn(fastparse.SynIf | fastparse.SynLoop | fastparse.SynDefer | fastparse.SynDiv | fastparse.SynLock | fastparse.SynSliceIndex | fastparse.SynCall); len(files) > 0 {
+		if files := filterSyn(fastparse.SynIf | fastparse.SynSwitch | fastparse.SynLoop | fastparse.SynDefer | fastparse.SynDiv | fastparse.SynLock | fastparse.SynSliceIndex | fastparse.SynCall); len(files) > 0 {
 			addFiltered(stateflow.CheckFiles(fset, importPath, files, v010.stateflow))
 		}
 	}
@@ -185,6 +185,27 @@ func runV010PackageAnalyzers(
 			addFiltered(out)
 		}
 	}
+}
+
+// applyV010PackageFilters applies rule filters and inline ignore suppressions
+// per-package using already-loaded pkg.RawSources (zero extra disk reads)
+// BEFORE caching, so warm runs skip file reads and suppression parsing.
+func applyV010PackageFilters(findings []report.Finding, pkg *fastparse.ParsedPackage, cfg *config.Config) []report.Finding {
+	if cfg == nil || len(findings) == 0 {
+		return findings
+	}
+	filtered := cfg.ApplyRuleFilters(findings)
+	if len(filtered) == 0 {
+		return nil
+	}
+	fileSources := make(map[string][]byte, len(pkg.FilePaths))
+	for i, fp := range pkg.FilePaths {
+		if i < len(pkg.RawSources) {
+			fileSources[fp] = pkg.RawSources[i]
+		}
+	}
+	kept, violations := cfg.ApplySuppressions(filtered, fileSources)
+	return append(kept, violations...)
 }
 
 func applyV010PostFilters(rep *report.Report, cfg *config.Config, wd string) {

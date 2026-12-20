@@ -130,10 +130,7 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 		store, _ = cache.Open("")
 	}
 	cfgHash := cfg.ConfigHash()
-	checkCfgHash := "v0.10-check:" + cfgHash
-	if cf.typed {
-		checkCfgHash += ":typed"
-	}
+	checkCfgHash := buildCheckCfgHash(cfgHash, wd, cf.typed)
 	bundle := buildProverBundle(cfg)
 	bundle.v010 = buildV010Bundle(cfg, wd)
 	bundle.typed = cf.typed
@@ -151,13 +148,16 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 		pkgCount   int
 		outcomes   []pkgOutcome
 		allWarmHit bool
+		scopeDirs  []string
 	)
 
 	if shared != nil && len(paths) == 1 && (paths[0] == "./..." || paths[0] == "...") {
 		pkgCount = len(shared.Discovered)
+		scopeDirs = discoveredDirs(shared.Discovered)
 		outcomes, allWarmHit = runFastPackages(shared.Discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
 	} else if discovered, ok := discoverFastPackages(paths, wd, fpOpts); ok {
 		pkgCount = len(discovered)
+		scopeDirs = discoveredDirs(discovered)
 		outcomes, allWarmHit = runFastPackages(discovered, shared, wd, cfg, bundle, store, cfgHash, checkCfgHash, fpOpts, workers)
 	} else {
 		ws, err := workspace.Load(paths, workspace.Options{
@@ -169,6 +169,9 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 			return nil, nil, "", err
 		}
 		pkgCount = len(ws.Packages)
+		for _, p := range ws.Packages {
+			scopeDirs = append(scopeDirs, p.Dir)
+		}
 		outcomes = runWorkspacePackages(ws.Packages, wd, cfg, bundle, store, cfgHash, checkCfgHash, workers)
 	}
 
@@ -197,14 +200,17 @@ func executeCheckInDir(wd string, paths []string, cf checkFlags, shared *fastpar
 		}
 	}
 
-	applyV010PostFilters(rep, cfg, wd)
+	if !allWarmHit {
+		applyV010PostFilters(rep, cfg, wd)
+	}
 
 	if cfg.Baseline != "" {
 		basePath := cfg.Baseline
 		if !filepath.IsAbs(basePath) {
 			basePath = filepath.Join(wd, basePath)
 		}
-		if err := applyBaselineCached(rep, basePath, wd, store, checkCfgHash, allWarmHit); err != nil {
+		scopeHash := cache.HashStrings(scopeDirs)
+		if err := applyBaselineCached(rep, basePath, wd, scopeHash, store, checkCfgHash, allWarmHit); err != nil {
 			return nil, nil, "", err
 		}
 	} else {
@@ -459,8 +465,9 @@ func analyzeFastPackage(
 		pkg.Dir, pkg.ImportPath, pkg.Fset,
 		nonTestAST, nonTestPaths, pkg.Files,
 		pkg, pkg.ImportSet,
-		wd, cfg, bundle, store, cfgHash,
+		wd, cfg, bundle, store, checkCfgHash,
 	)
+	findings = applyV010PackageFilters(findings, pkg, cfg)
 
 	funcCount := countFunctions(pkg.Files)
 	if store.Enabled() && len(discoveredRelFiles) > 0 {
@@ -536,7 +543,7 @@ func runWorkspacePackages(
 					pkg.Dir, pkg.ImportPath, pkg.Fset,
 					pkg.Syntax, pkg.GoFiles, allAST,
 					nil, pkgFlags,
-					wd, cfg, bundle, store, cfgHash,
+					wd, cfg, bundle, store, checkCfgHash,
 				)
 				outcomes[idx] = pkgOutcome{
 					funcs:    countFunctions(allAST),
@@ -718,7 +725,7 @@ func runPackageAnalyzers(
 	if files := filterSyn(fastparse.SynDiv | fastparse.SynSliceIndex | fastparse.SynTypeAssert | fastparse.SynFloat | fastparse.SynDefer | fastparse.SynLoop | fastparse.SynCall); len(files) > 0 {
 		addFiltered(safety.CheckFiles(fset, importPath, files, bundle.safety))
 	}
-	if files := filterSyn(fastparse.SynLoop); len(files) > 0 {
+	if files := filterSyn(fastparse.SynLoop | fastparse.SynSyubilSpec); len(files) > 0 {
 		addFiltered(alloccheck.CheckFiles(fset, importPath, files, bundle.alloc))
 	}
 	if pkgFlags.Has(fastparse.HasOS | fastparse.HasExec | fastparse.HasHTTP | fastparse.HasHTML | fastparse.HasSyscall) {

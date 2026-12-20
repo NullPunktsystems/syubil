@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"go/ast"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/cryptocheck"
 	"github.com/NullPunktsystems/syubil/pkg/deadcode"
 	"github.com/NullPunktsystems/syubil/pkg/errcheck"
+	"github.com/NullPunktsystems/syubil/pkg/fastparse"
 	"github.com/NullPunktsystems/syubil/pkg/hygiene"
 	"github.com/NullPunktsystems/syubil/pkg/lifecycle"
 	"github.com/NullPunktsystems/syubil/pkg/netcheck"
@@ -30,10 +32,41 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/structcheck"
 )
 
-func applyBaselineCached(rep *report.Report, basePath, wd string, store *cache.Store, checkCfgHash string, allWarmHit bool) error {
+// buildCheckCfgHash mixes the config hash, binary fingerprint (mtime+size),
+// optional syubil.rules.json stat, and --typed mode so rebuilding syubil or
+// editing policy rules automatically invalidates stale cache entries.
+func buildCheckCfgHash(cfgHash, wd string, typed bool) string {
+	var b strings.Builder
+	b.WriteString("v0.10-check:")
+	b.WriteString(cfgHash)
+	if typed {
+		b.WriteString(":typed")
+	}
+	if exe, err := os.Executable(); err == nil {
+		if st, err := os.Stat(exe); err == nil {
+			fmt.Fprintf(&b, ":bin=%d-%d", st.ModTime().UnixNano(), st.Size())
+		}
+	}
+	if wd != "" {
+		if st, err := os.Stat(filepath.Join(wd, "syubil.rules.json")); err == nil {
+			fmt.Fprintf(&b, ":pol=%d-%d", st.ModTime().UnixNano(), st.Size())
+		}
+	}
+	return b.String()
+}
+
+func discoveredDirs(discovered []fastparse.PackageFileList) []string {
+	dirs := make([]string, len(discovered))
+	for i, d := range discovered {
+		dirs[i] = d.Dir
+	}
+	return dirs
+}
+
+func applyBaselineCached(rep *report.Report, basePath, wd, scopeHash string, store *cache.Store, checkCfgHash string, allWarmHit bool) error {
 	baseDir := filepath.Dir(basePath)
 	baseName := filepath.Base(basePath)
-	cacheKey := "baseline:" + basePath
+	cacheKey := "baseline:" + basePath + ":" + scopeHash
 
 	if allWarmHit && store.Enabled() {
 		if hit := store.LookupPackage(cacheKey, baseDir, []string{baseName}, checkCfgHash); hit.Hit && hit.Result != nil {
@@ -79,21 +112,25 @@ func checkPolicyCached(wd string, store *cache.Store, checkCfgHash string, allWa
 		}
 		return nil, err
 	}
-	polKey := "policy:" + wd
-	if allWarmHit && store.Enabled() {
-		if hit := store.LookupPackage(polKey, wd, []string{"syubil.rules.json"}, checkCfgHash); hit.Hit && hit.Result != nil {
-			return cachedFindingsToReport(hit.Result.Findings), nil
-		}
-	}
 	pol, err := policy.LoadDir(wd)
 	if err != nil || pol == nil {
 		return nil, err
+	}
+	// Only reuse cached policy findings on allWarmHit when the policy contains
+	// purely Go-source rules (no non-Go file/pattern checks that could change
+	// without modifying any .go file).
+	hasNonGoRules := len(pol.ForbidPatterns) > 0 || len(pol.RequirePatterns) > 0 || len(pol.RequiredFiles) > 0 || len(pol.FileRules) > 0
+	polKey := "policy:" + wd
+	if allWarmHit && !hasNonGoRules && store.Enabled() {
+		if hit := store.LookupPackage(polKey, wd, []string{"syubil.rules.json"}, checkCfgHash); hit.Hit && hit.Result != nil {
+			return cachedFindingsToReport(hit.Result.Findings), nil
+		}
 	}
 	polFindings, err := policy.CheckDir(wd, pol)
 	if err != nil {
 		return nil, err
 	}
-	if store.Enabled() {
+	if !hasNonGoRules && store.Enabled() {
 		if stamps, serr := cache.ComputeFileStamps(wd, []string{"syubil.rules.json"}, nil); serr == nil {
 			store.PutPackage(&cache.PackageResult{
 				PkgKey:     polKey,

@@ -62,7 +62,7 @@ Syubil is a practical build-time static verifier, not a mechanized theorem prove
 
 - **Abstract interpretation boundaries:** Complex pointer aliasing across arbitrary heap graphs, reflection (`reflect.Value`), `unsafe` pointer arithmetic, and unbounded loop invariants beyond 2 to 4 boundary unrolls are approximated conservatively rather than modeled completely.
 - **Differential testing vs. formal soundness:** Randomized differential test suites verify solver and stdlib-model consistency on sampled inputs, not machine-checked mathematical soundness proofs.
-- **Static heuristics:** Non-contract rules (`SYUBIL006`..`SYUBIL035`) are AST, call-graph, and optional `go/types` analyzers tuned for high signal and low false positives; pair `syubil check` with `syubil auto-test`, `go test -race`, and `syubil fuzz --run` for dynamic coverage.
+- **Static heuristics:** Non-contract rules (`SYUBIL006`..`SYUBIL040`) are AST, call-graph, and optional `go/types` analyzers tuned for high signal and low false positives; pair `syubil check` with `syubil auto-test`, `go test -race`, and `syubil fuzz --run` for dynamic coverage.
 
 ### Contract Directives
 
@@ -114,7 +114,7 @@ Every rule has a single authoritative owner with zero duplicate detections acros
 | `SYUBIL029` | Hygiene | `pkg/lineguard` | Configurable per-file line-count limit enforcer (default 1000 lines, extensions, excludes, per-file overrides) |
 | `SYUBIL030` | CGO / FFI | `pkg/cgocheck` | Unpinned Go-pointer-to-Go-pointer in `C.*`, leaked `C.CString`/`C.CBytes`/`C.malloc`, unpinned `runtime.Pinner`, raw `unsafe.Pointer(uintptr)` |
 | `SYUBIL031` | Correctness | `pkg/errcheck` | Ignored error-returning calls, empty `if err != nil {}` blocks, and silent failure swallowing |
-| `SYUBIL032` | Policy | `pkg/policy` | Project-wide `syubil.rules.json` v1/v2 hard rules: `extends` + built-in presets, `import_rules`, `forbid_calls`, `forbid_types`, `forbid_patterns`, `require_patterns`, `required_files`, `naming_rules`, `doc_rules`, `complexity_limits`, `struct_tag_rules`, `forbid_directives`, `file_rules`, and `layer_dag` |
+| `SYUBIL032` | Policy | `pkg/policy` | Project-wide `syubil.rules.json` v1/v2/v3 hard rules: `extends` + built-in presets, `import_rules`, `forbid_calls`, `forbid_types`, `forbid_patterns`, `require_patterns`, `required_files`, `naming_rules`, `doc_rules`, `complexity_limits`, `struct_tag_rules`, `forbid_directives`, `file_rules`, `layer_dag`, `custom_typestates`, `custom_taint`, `must_follow`, and `forbid_ast_patterns` |
 | `SYUBIL033` | Nil Safety | `pkg/nilflow` | Typed-nil interface trap, dereference after `if x == nil` without exit, inferred interprocedural nil return/param hazards, write to uninitialized nil map, literal `nil` `context.Context` |
 | `SYUBIL034` | Correctness | `pkg/structcheck` | Shadowed `err` hiding outer return, unkeyed external struct literals, and range-loop mutation hazards |
 | `SYUBIL035` | Lifecycle | `pkg/lifecycle` | Stateful struct double-close channel panic, post-close use-after-close mutation, incomplete `Reset()` field drift, and uninitialized struct map write hazard |
@@ -220,10 +220,12 @@ All numbers below are live measurements on AMD Ryzen 5 7600 (Linux amd64, `CGO_E
 
 | Workload | Result | Notes |
 | :--- | :--- | :--- |
-| Multi-repo cold scan (5 repos, `427` packages, `17,149` functions) | **2.45 s** | Single-pass `fastparse` + `ImportFlags` + call-graph inference + 35 rules |
-| Multi-repo warm cache scan (5 repos, `427` packages, `17,149` functions) | **34.1 ms** | **71.9x** faster than cold (3-run median) via binary `index.bin` + parallel stat fast-path |
-| Large app repo cold -> warm (`124` packages, `5,636` functions) | **891.3 ms -> 12.3 ms** | **72.7x** warm speedup |
-| Syubil self-scan cold -> warm (`55` packages, `1,908` functions) | **298.5 ms -> 3.9 ms** | **76.7x** warm speedup |
+| Syubil self-scan cold -> warm (`55` pkgs, `1,908` funcs, `40` rules) | **287.2 ms -> 5.5 ms** (`--summary`) / **12.9 ms** (`json`) | **3.05x** faster cold than v0.9.0 (877.3 ms), **52x** warm speedup (3-run median) |
+| Large multi-pkg repo cold -> warm (`158` pkgs, `6,421` funcs, `40` rules) | **736.0 ms -> 10.8 ms** (`--summary`) / **11.9 ms** (`json`) | **1.40x** faster cold, **2.14x** faster warm than v0.9.0 via cached baseline &amp; Cache v2 |
+| Medium repo cold -> warm (`84` pkgs, `2,737` funcs, `40` rules) | **160.7 ms -> 4.7 ms** (`--summary`) / **5.9 ms** (`json`) | **1.55x** faster cold than v0.9.0 (249.3 ms) |
+| `syubil verify --skip-tests --no-stamp .` | **594.4 ms** | **3.76x** faster than v0.9.0 (2,233.6 ms); `secretscan` 10.1 ms, `static-check` 101.1 ms |
+| `syubil test --inline-only` (`8` directives, `57` cases) | **4.70 ms CLI** (2.65 ms internal) | Zero `go test` compilation via `pkg/fasteval` |
+| `syubil auto-test` (`10` pkgs, `305` cases, `-race`) | **1.45 s cold -> 3.2 ms warm** | Batched `go test -overlay` + SHA-256 cache (**454x** CLI warm speedup) |
 | `pkg/cache` `BenchmarkWarmCacheLookup` (`40` pkgs / `160` files) | **162 us/op** | Parallel `(mtime, size)` stat fast-path |
 | `pkg/fastparse` `BenchmarkFilterFilesSkip` | **1.50 ns/op** | `0 B/op`, `0 allocs/op` |
 | `pkg/fastparse` `BenchmarkParseWorkspace` (`25` pkgs / `100` files) | **1.28 ms/op** | Single-pass parallel AST + `ImportFlags` |

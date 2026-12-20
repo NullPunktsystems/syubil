@@ -446,3 +446,86 @@ func TestV010PolicyV3(t *testing.T) {
 		t.Fatalf("expected policy v3 must_follow failure, got code=%d out=%q", code, out)
 	}
 }
+
+func TestV010FastPathEquivalenceAndBaselineScopeIsolation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/eqtest\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkgA := filepath.Join(dir, "pkga")
+	pkgB := filepath.Join(dir, "pkgb")
+	if err := os.MkdirAll(pkgA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pkgB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Loop-free //syubil:no_alloc function MUST still be checked by alloccheck (SYUBIL011).
+	srcA := `package pkga
+
+//syubil:no_alloc
+func AllocNoLoop(n int) []byte {
+	return make([]byte, n)
+}
+`
+	srcB := `package pkgb
+
+func SelfAssign(x int) int {
+	x = x
+	return x
+}
+`
+	if err := os.WriteFile(filepath.Join(pkgA, "a.go"), []byte(srcA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgB, "b.go"), []byte(srcB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty baseline file to test scoped baseline cache isolation.
+	basePath := filepath.Join(dir, ".syubil-baseline.json")
+	if err := os.WriteFile(basePath, []byte(`{"version":"1","entries":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(dir, ".syubil-cache")
+
+	// 1. Check only ./pkga first (populates cache + scoped baseline entry for ./pkga).
+	repA, _, _, err := executeCheckInDir(dir, []string{"./pkga"}, checkFlags{
+		cacheDir:     cacheDir,
+		baselinePath: basePath,
+	}, nil)
+	if err != nil {
+		t.Fatalf("check ./pkga: %v", err)
+	}
+	hasSYUBIL011 := false
+	for _, f := range repA.Findings {
+		if f.RuleID == "SYUBIL011" {
+			hasSYUBIL011 = true
+		}
+	}
+	if !hasSYUBIL011 {
+		t.Fatalf("expected SYUBIL011 on loop-free //syubil:no_alloc function, got %+v", repA.Findings)
+	}
+
+	// 2. Check ./... next with the SAME baseline & cache dir: must include pkgb's SYUBIL037,
+	// proving baseline cache keys are isolated by target package scope.
+	repAll, _, _, err := executeCheckInDir(dir, []string{"./..."}, checkFlags{
+		cacheDir:     cacheDir,
+		baselinePath: basePath,
+	}, nil)
+	if err != nil {
+		t.Fatalf("check ./...: %v", err)
+	}
+	has011, has037 := false, false
+	for _, f := range repAll.Findings {
+		if f.RuleID == "SYUBIL011" {
+			has011 = true
+		}
+		if f.RuleID == "SYUBIL037" {
+			has037 = true
+		}
+	}
+	if !has011 || !has037 {
+		t.Fatalf("expected both SYUBIL011 and SYUBIL037 on ./..., got has011=%v has037=%v findings=%+v", has011, has037, repAll.Findings)
+	}
+}
