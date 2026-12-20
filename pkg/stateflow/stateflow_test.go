@@ -201,6 +201,56 @@ func load(flag bool) int {
 			wantCount: 0,
 		},
 		{
+			name: "unchecked strings.Index -1 slice panic",
+			src: `package sample
+import "strings"
+func beforeColon(s string) string {
+	i := strings.Index(s, ":")
+	return s[:i]
+}
+`,
+			wantCount: 1,
+			wantKind:  kindUncheckedIndexNeg1,
+		},
+		{
+			name: "checked strings.Index >= 0 is clean",
+			src: `package sample
+import "strings"
+func beforeColon(s string) string {
+	i := strings.Index(s, ":")
+	if i < 0 {
+		return s
+	}
+	return s[:i]
+}
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mismatched RLock with Unlock",
+			src: `package sample
+import "sync"
+func read(mu *sync.RWMutex) {
+	mu.RLock()
+	defer mu.Unlock()
+}
+`,
+			wantCount: 1,
+			wantKind:  kindMismatchedLock,
+		},
+		{
+			name: "mismatched muA Lock with muB Unlock",
+			src: `package sample
+import "sync"
+func swap(muA, muB *sync.Mutex) {
+	muA.Lock()
+	defer muB.Unlock()
+}
+`,
+			wantCount: 1,
+			wantKind:  kindMismatchedLock,
+		},
+		{
 			name: "disabled rule produces no findings",
 			src: `package sample
 func ratio(a, b int) float64 { return float64(a / b) }

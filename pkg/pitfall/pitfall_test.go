@@ -271,6 +271,40 @@ func work() error {
 			wantKind:  kindEagerDeferArg,
 		},
 		{
+			name: "raw nanosecond duration literal",
+			src: `package sample
+import "time"
+func wait() {
+	time.Sleep(100)
+}
+`,
+			wantCount: 1,
+			wantKind:  kindRawNanosecondDuration,
+		},
+		{
+			name: "multiplied time.Duration is clean",
+			src: `package sample
+import "time"
+func wait() {
+	time.Sleep(100 * time.Millisecond)
+}
+`,
+			wantCount: 0,
+		},
+		{
+			name: "non-deterministic first-key map return",
+			src: `package sample
+func firstKey(m map[string]int) string {
+	for k := range m {
+		return k
+	}
+	return ""
+}
+`,
+			wantCount: 1,
+			wantKind:  kindNonDetMapReturn,
+		},
+		{
 			name: "disabled rule produces no findings",
 			src: `package sample
 import "regexp"

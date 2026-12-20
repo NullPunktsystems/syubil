@@ -21,6 +21,7 @@ func checkFuncPitfalls(fset *token.FileSet, pkgName string, fn *ast.FuncDecl) []
 	zeroLenSlices := make(map[string]bool)
 	nilChans := make(map[string]bool)
 	nonPtrVars := make(map[string]bool)
+	mapVars := collectMapVars(fn)
 	hasDefer := false
 
 	// Check block-sequential pitfalls (http.Error missing return, os.Exit w/ defer,
@@ -192,6 +193,10 @@ func checkFuncPitfalls(fset *token.FileSet, pkgName string, fn *ast.FuncDecl) []
 					if fnd, hit := checkFmtCall(fset, pkgName, fnName, x); hit {
 						out = append(out, fnd)
 					}
+					// raw nanosecond integer literal passed to time.Sleep/NewTimer/WithTimeout
+					if fnd, hit := checkRawNanosecondDuration(fset, pkgName, fnName, x); hit {
+						out = append(out, fnd)
+					}
 				}
 			})
 
@@ -212,6 +217,9 @@ func checkFuncPitfalls(fset *token.FileSet, pkgName string, fn *ast.FuncDecl) []
 				}
 				walkStmts(s.Body.List, inDeferLit)
 			case *ast.RangeStmt:
+				if fnd, hit := checkNonDetMapReturn(fset, pkgName, fnName, s, mapVars); hit {
+					out = append(out, fnd)
+				}
 				walkStmts(s.Body.List, inDeferLit)
 			case *ast.SwitchStmt:
 				for _, c := range s.Body.List {

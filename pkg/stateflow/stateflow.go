@@ -293,6 +293,8 @@ func analyzeFunc(fset *token.FileSet, pkgName string, fn *ast.FuncDecl) []report
 
 	walkBlock(fn.Body.List)
 	out = append(out, checkLostOuterShadowing(fset, pkgName, fnName, fn)...)
+	out = append(out, checkUncheckedIndexNeg1(fset, pkgName, fnName, fn.Body)...)
+	out = append(out, checkMismatchedLockUnlock(fset, pkgName, fnName, fn.Body)...)
 	return out
 }
 
