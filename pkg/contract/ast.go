@@ -20,6 +20,9 @@ const (
 	KindNoOOB
 	KindNoNil
 	KindNoOverflow
+	KindPure
+	KindNoPanic
+	KindInvariant
 )
 
 // String returns the canonical directive name.
@@ -39,6 +42,12 @@ func (k DirectiveKind) String() string {
 		return "no_nil"
 	case KindNoOverflow:
 		return "no_overflow"
+	case KindPure:
+		return "pure"
+	case KindNoPanic:
+		return "no_panic"
+	case KindInvariant:
+		return "invariant"
 	default:
 		return "unknown"
 	}
@@ -70,6 +79,9 @@ type FuncContract struct {
 	NoOOB      bool
 	NoNil      bool
 	NoOverflow bool
+	Pure       bool
+	NoPanic    bool
+	Invariants []Directive
 	Directives []Directive
 }
 

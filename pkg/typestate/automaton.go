@@ -192,7 +192,7 @@ func handleAssign(s *ast.AssignStmt, env map[string]*trackedRes, errToRes map[st
 		return
 	}
 	lhsID, ok := s.Lhs[0].(*ast.Ident)
-	if !ok || lhsID.Name == "_" {
+	if !ok || lhsID.Name == "_" || lhsID.Name == "err" || strings.HasSuffix(lhsID.Name, "Err") || strings.HasSuffix(lhsID.Name, "Error") {
 		return
 	}
 
@@ -271,9 +271,8 @@ func handleCallStateTransition(ce *ast.CallExpr, env map[string]*trackedRes, pro
 	}
 	res, tracked := env[recvID.Name]
 	if !tracked {
-		// Even for untracked variables, check if an explicit release is called twice?
-		// Only track if it's a known cleanup method so we catch double-close on params too!
-		if proto.allCleanupNames[sel.Sel.Name] {
+		// Only track 0-arg instance cleanup calls (skip package-level calls like syscall.Close(fd)).
+		if len(ce.Args) == 0 && proto.allCleanupNames[sel.Sel.Name] {
 			st := stateClosed
 			if isDefer {
 				st = stateDeferred
@@ -295,12 +294,16 @@ func handleCallStateTransition(ce *ast.CallExpr, env map[string]*trackedRes, pro
 	if res.validReleases[mname] || proto.allCleanupNames[mname] {
 		switch res.state {
 		case stateClosed:
+			// Idiomatic Go: Commit after Rollback or Rollback after Commit is a safe no-op.
+			if isTxCommitRollbackPair(res.closedMethod, mname) {
+				return true
+			}
 			emit(ce.Pos(), kindDoubleRelease, report.StatusFailed, report.SeverityError,
 				fmt.Sprintf("double release: %s.%s() called after %s.%s() already closed the resource",
 					res.varName, mname, res.varName, res.closedMethod),
 				fmt.Sprintf("Remove the duplicate %s.%s() call.", res.varName, mname))
 		case stateDeferred:
-			if !isDefer {
+			if !isDefer && !isTxCommitRollbackPair(res.closedMethod, mname) {
 				emit(ce.Pos(), kindDoubleRelease, report.StatusWarning, report.SeverityWarning,
 					fmt.Sprintf("double release: explicit %s.%s() called while defer %s.%s() is already scheduled",
 						res.varName, mname, res.varName, res.closedMethod),
@@ -318,7 +321,8 @@ func handleCallStateTransition(ce *ast.CallExpr, env map[string]*trackedRes, pro
 	}
 
 	// Non-cleanup method called on a closed resource -> use-after-release!
-	if res.state == stateClosed {
+	// Allow clip.Path `p.Close(); p.End()` finalizing pattern.
+	if res.state == stateClosed && !(res.closedMethod == "Close" && mname == "End") {
 		emit(ce.Pos(), kindUseAfterRelease, report.StatusFailed, report.SeverityError,
 			fmt.Sprintf("use after release: %s.%s() called after %s.%s()",
 				res.varName, mname, res.varName, res.closedMethod),
@@ -326,6 +330,10 @@ func handleCallStateTransition(ce *ast.CallExpr, env map[string]*trackedRes, pro
 		return true
 	}
 	return false
+}
+
+func isTxCommitRollbackPair(a, b string) bool {
+	return (a == "Rollback" && b == "Commit") || (a == "Commit" && b == "Rollback")
 }
 
 func matchAcquireCall(ce *ast.CallExpr, proto *protocolCatalog) (map[string]bool, string) {
@@ -407,7 +415,7 @@ func checkExprUseAfterClose(expr ast.Expr, env map[string]*trackedRes, proto *pr
 		case *ast.CallExpr:
 			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
 				if id, ok := sel.X.(*ast.Ident); ok {
-					if res, tracked := env[id.Name]; tracked && res.state == stateClosed && !res.validReleases[sel.Sel.Name] {
+					if res, tracked := env[id.Name]; tracked && res.state == stateClosed && !res.validReleases[sel.Sel.Name] && !(res.closedMethod == "Close" && sel.Sel.Name == "End") {
 						emit(x.Pos(), kindUseAfterRelease, report.StatusFailed, report.SeverityError,
 							fmt.Sprintf("use after release: %s.%s() called after %s.%s()",
 								res.varName, sel.Sel.Name, res.varName, res.closedMethod),

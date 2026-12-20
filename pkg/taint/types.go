@@ -131,6 +131,19 @@ func (f Flow) ToFinding() report.Finding {
 	}
 }
 
+// CustomSink configures a user-defined taint sink pattern and its category.
+type CustomSink struct {
+	Pattern string
+	Kind    SinkKind
+}
+
+// Options configures custom taint sources, sinks, and sanitizers.
+type Options struct {
+	CustomSources    []string
+	CustomSinks      []CustomSink
+	CustomSanitizers []string
+}
+
 // Result holds all inter-procedural taint flows and discovered function
 // summaries for an analyzed Go package.
 type Result struct {

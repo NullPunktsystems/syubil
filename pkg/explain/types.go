@@ -1,6 +1,6 @@
 // Package explain provides Syubil's structured rule documentation, root-cause
 // analysis, mathematical proof-trace descriptions, CWE mappings, and minimal
-// fix examples for all SYUBIL001..SYUBIL039 rules.
+// fix examples for all SYUBIL001..SYUBIL040 rules.
 package explain
 
 import (
@@ -65,7 +65,7 @@ func Count() int {
 	return len(catalog)
 }
 
-// All returns all registered rules sorted by rule ID (SYUBIL001..SYUBIL039).
+// All returns all registered rules sorted by rule ID (SYUBIL001..SYUBIL040).
 func All() []RuleDoc {
 	out := make([]RuleDoc, 0, len(catalog))
 	for _, doc := range catalog {

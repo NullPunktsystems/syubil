@@ -306,11 +306,12 @@ func receiverReturnedOrEscapes(body *ast.BlockStmt, rvar string) bool {
 // ---------------------------------------------------------------------------
 
 type fieldUsage struct {
-	pos     token.Pos
-	reads   int
-	writes  int
-	addrOf  bool
-	hasTags bool
+	pos      token.Pos
+	reads    int
+	writes   int
+	addrOf   bool
+	hasTags  bool
+	zeroInit bool // true for sync.Mutex, sync.Once, bytes.Buffer, atomic.*, etc.
 }
 
 type structUsage struct {
@@ -347,13 +348,15 @@ func checkDeadStructFields(fset *token.FileSet, pkgName string, files []*ast.Fil
 						continue // embedded field
 					}
 					tagged := fld.Tag != nil && strings.TrimSpace(fld.Tag.Value) != ""
+					zeroOK := isZeroUsableFieldType(typeBaseName(fld.Type))
 					for _, nm := range fld.Names {
 						if nm.Name == "_" || isExported(nm.Name) {
 							continue
 						}
 						su.fields[nm.Name] = &fieldUsage{
-							pos:     nm.Pos(),
-							hasTags: tagged,
+							pos:      nm.Pos(),
+							hasTags:  tagged,
+							zeroInit: zeroOK,
 						}
 					}
 				}
@@ -408,7 +411,7 @@ func checkDeadStructFields(fset *token.FileSet, pkgName string, files []*ast.Fil
 					report.StatusWarning, report.SeverityWarning,
 					fmt.Sprintf("field %s.%s is written (%d times) but never read", sname, fname, fu.writes),
 					fmt.Sprintf("Remove dead field %s.%s or read it where intended.", sname, fname)))
-			} else if fu.reads > 0 && fu.writes == 0 {
+			} else if fu.reads > 0 && fu.writes == 0 && !fu.zeroInit {
 				out = append(out, makeFinding(fset, pkgName, "", fu.pos, kindDeadStructField,
 					report.StatusWarning, report.SeverityWarning,
 					fmt.Sprintf("field %s.%s is read (%d times) but never written (always zero value)", sname, fname, fu.reads),
@@ -559,7 +562,7 @@ func trackStructUsageInBody(body *ast.BlockStmt, varTypes map[string]string, str
 		return true
 	})
 
-	// Second pass for reads.
+	// Second pass for reads (including indirect selectors like items[i].field or a.b.field).
 	ast.Inspect(body, func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)
 		if !ok || writeNodes[sel] || addrNodes[sel] {
@@ -569,11 +572,29 @@ func trackStructUsageInBody(body *ast.BlockStmt, varTypes map[string]string, str
 			if su := structs[varTypes[id.Name]]; su != nil {
 				if fu := su.fields[sel.Sel.Name]; fu != nil {
 					fu.reads++
+					return true
 				}
+			}
+		}
+		// Conservative fallback: any untracked selector expression `.field` in the package
+		// (e.g., slice[i].field, m[k].field, outer.inner.field) counts as a read so we do not
+		// report false-positive unread fields on structs stored in collections.
+		for _, su := range structs {
+			if fu := su.fields[sel.Sel.Name]; fu != nil {
+				fu.reads++
 			}
 		}
 		return true
 	})
+}
+
+func isZeroUsableFieldType(tn string) bool {
+	switch tn {
+	case "Mutex", "RWMutex", "Once", "WaitGroup", "Cond", "Pool", "Map",
+		"Buffer", "Builder", "Int32", "Int64", "Uint32", "Uint64", "Bool", "Pointer", "Value":
+		return true
+	}
+	return false
 }
 
 func isExported(name string) bool {

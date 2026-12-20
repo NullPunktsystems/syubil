@@ -107,9 +107,16 @@ func AnalyzeSources(pkgName string, files map[string]string) (*Result, error) {
 // AnalyzeFiles runs inter-procedural callgraph taint analysis over already-parsed
 // AST files belonging to a single Go package.
 func AnalyzeFiles(fset *token.FileSet, pkgName string, files []*ast.File) *Result {
+	return AnalyzeFilesWithOptions(fset, pkgName, files, Options{})
+}
+
+// AnalyzeFilesWithOptions runs inter-procedural callgraph taint analysis with
+// optional custom sources, sinks, and sanitizers.
+func AnalyzeFilesWithOptions(fset *token.FileSet, pkgName string, files []*ast.File, opts Options) *Result {
 	eng := &engine{
 		fset:      fset,
 		pkgName:   pkgName,
+		opts:      opts,
 		funcs:     make(map[string]*funcNode),
 		byShort:   make(map[string][]*funcNode),
 		summaries: make(map[string]*funcSummary),
@@ -193,6 +200,7 @@ func AnalyzeFiles(fset *token.FileSet, pkgName string, files []*ast.File) *Resul
 type engine struct {
 	fset      *token.FileSet
 	pkgName   string
+	opts      Options
 	funcs     map[string]*funcNode
 	order     []*funcNode
 	byShort   map[string][]*funcNode
@@ -362,6 +370,9 @@ func (e *engine) evalExprTaint(expr ast.Expr, fn *funcNode, vars map[string]varT
 	if src, ok := isUntrustedSourceExpr(expr, fn.imports); ok {
 		return varTaint{fromHTTP: true, sourceExpr: src}
 	}
+	if src, ok := e.matchCustomSource(expr); ok {
+		return varTaint{fromHTTP: true, sourceExpr: src}
+	}
 
 	switch x := expr.(type) {
 	case *ast.ParenExpr:
@@ -380,9 +391,12 @@ func (e *engine) evalExprTaint(expr ast.Expr, fn *funcNode, vars map[string]varT
 		rt := e.evalExprTaint(x.Y, fn, vars, checkedSan)
 		return mergeVarTaint(lt, rt)
 	case *ast.CallExpr:
-		// Direct stdlib sanitizer call.
+		// Direct stdlib or custom sanitizer call.
 		if mask := callSanitizerMask(x, fn.imports); mask != SanitizeNone {
 			return varTaint{sanitized: mask}
+		}
+		if e.matchCustomSanitizer(x) {
+			return varTaint{sanitized: SanitizeAll}
 		}
 		// filepath.Join / path.Join propagates taint from args[1..] (and arg[0] if HTTP-tainted).
 		if isFilepathJoin(x, fn.imports) {
@@ -561,6 +575,28 @@ func (e *engine) computeSummary(fn *funcNode) bool {
 						}
 						if addParamSink(sum, pIdx, ps) {
 							changed = true
+						}
+					}
+				}
+			}
+
+			// Custom configured taint sink.
+			if sinkName, sinkKind, ok := e.matchCustomSink(node); ok {
+				for _, arg := range node.Args {
+					at := e.evalExprTaint(arg, fn, vars, checkedSan)
+					if !at.sanitized.Blocks(sinkKind) {
+						for pIdx := range at.params {
+							ps := paramSink{
+								SinkKind:   sinkKind,
+								SinkFunc:   fn.displayName,
+								SinkCall:   sinkName,
+								SinkPos:    node.Pos(),
+								Chain:      []string{fn.displayName, sinkName},
+								Suggestion: sinkSuggestion(sinkKind),
+							}
+							if addParamSink(sum, pIdx, ps) {
+								changed = true
+							}
 						}
 					}
 				}

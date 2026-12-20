@@ -93,16 +93,22 @@ func ParseDirectiveLine(line string) (Directive, bool, error) {
 		dir.Kind = KindNoNil
 	case "no_overflow":
 		dir.Kind = KindNoOverflow
+	case "pure":
+		dir.Kind = KindPure
+	case "no_panic":
+		dir.Kind = KindNoPanic
+	case "invariant":
+		dir.Kind = KindInvariant
 	default:
 		return Directive{}, true, Diagnostic{
 			Col:     1,
-			Message: fmt.Sprintf("unknown directive %q (expected requires, ensures, no_nan, no_div_zero, no_oob, no_nil, or no_overflow)", name),
+			Message: fmt.Sprintf("unknown directive %q (expected requires, ensures, invariant, no_nan, no_div_zero, no_oob, no_nil, no_overflow, pure, or no_panic)", name),
 			Raw:     line,
 		}
 	}
 
 	switch dir.Kind {
-	case KindRequires, KindEnsures:
+	case KindRequires, KindEnsures, KindInvariant:
 		if body == "" {
 			return Directive{}, true, Diagnostic{
 				Col:     1,

@@ -531,6 +531,15 @@ func minePairedCallsAndGuards(pkgs []PackageInput, opts Options) []report.Findin
 	return out
 }
 
+var pureUtilityPackages = map[string]bool{
+	"math": true, "strings": true, "bytes": true, "filepath": true, "path": true,
+	"strconv": true, "fmt": true, "sort": true, "slices": true, "maps": true,
+	"time": true, "unicode": true, "utf8": true, "regexp": true, "reflect": true,
+	"errors": true, "cmp": true, "bits": true, "binary": true, "hex": true,
+	"base64": true, "json": true, "url": true, "http": true, "ast": true,
+	"token": true, "types": true, "flag": true, "image": true, "color": true,
+}
+
 func collectPairedCallsInFunc(
 	fset *token.FileSet,
 	pkgName, fnName string,
@@ -555,7 +564,7 @@ func collectPairedCallsInFunc(
 			return true
 		}
 		rk := exprKey(sel.X)
-		if rk == "" {
+		if rk == "" || pureUtilityPackages[rk] {
 			return true
 		}
 		perRecv[rk] = append(perRecv[rk], callRec{

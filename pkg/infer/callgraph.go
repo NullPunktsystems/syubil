@@ -17,6 +17,19 @@ type SummaryTable struct {
 	Summaries    map[string]*FuncSummary
 	ByLocalName  map[string]*FuncSummary
 	ByMethodName map[string][]*FuncSummary
+	External     map[string]*SummaryTable
+}
+
+// AttachExternal registers an imported package's SummaryTable under alias
+// (package name or import alias) for cross-package call resolution.
+func (t *SummaryTable) AttachExternal(alias string, ext *SummaryTable) {
+	if t == nil || ext == nil || alias == "" {
+		return
+	}
+	if t.External == nil {
+		t.External = make(map[string]*SummaryTable)
+	}
+	t.External[alias] = ext
 }
 
 // Lookup returns the summary for a function or method in the table.
@@ -52,10 +65,19 @@ func (t *SummaryTable) LookupCall(call *ast.CallExpr, localTypes map[string]stri
 			return nil
 		}
 		methName := fun.Sel.Name
-		if id, ok := fun.X.(*ast.Ident); ok && localTypes != nil {
-			if recvType := localTypes[id.Name]; recvType != "" {
-				if s := t.Lookup(t.Package, recvType, methName); s != nil {
-					return s
+		if id, ok := fun.X.(*ast.Ident); ok {
+			if t.External != nil {
+				if ext := t.External[id.Name]; ext != nil {
+					if s := ext.ByLocalName[methName]; s != nil {
+						return s
+					}
+				}
+			}
+			if localTypes != nil {
+				if recvType := localTypes[id.Name]; recvType != "" {
+					if s := t.Lookup(t.Package, recvType, methName); s != nil {
+						return s
+					}
 				}
 			}
 		}

@@ -601,4 +601,29 @@ copy(dst, src) // copies 0 bytes because len(dst) == 0`,
 copy(dst, src)`,
 		MinimalFix: "Fix the Go semantic trap directly (allocate copy destinations with len(src), use TrimPrefix/TrimSuffix for literal strings, return after http.Error, wrap recover() in a deferred closure, and pass pointers to errors.As/json.Unmarshal).",
 	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL040",
+		Title:           "CFG Dataflow Anomaly",
+		Category:        "correctness",
+		DefaultSeverity: "error",
+		CWE:             "CWE-476",
+		Summary:         "Detects general control-flow and dataflow anomalies without domain-specific rules: pointer use before nil check, overwritten unchecked error values, single-iteration loops, truncating integer division cast to float, defer-shadowed named return errors, and ascending loop index skips during in-place slice deletion.",
+		RootCause:       "Dereferencing a pointer before checking it for nil panics before the guard is reached; overwriting an unchecked error silently drops failures; truncating int division before float conversion loses precision; and shadowing a named error return inside a deferred closure prevents cleanup errors from propagating.",
+		ProofTrace:      "CFG dataflow prover (`pkg/stateflow`) tracked straight-line pointer dereferences versus subsequent nil guards, error variable def-use chains, loop exit paths, integer division expressions inside float casts, deferred closure short-variable declarations, and slice-shrinking index loops.",
+		BadExample: `func greet(u *User) string {
+	n := u.Name
+	if u == nil { // too late: u was already dereferenced
+		return ""
+	}
+	return n
+}`,
+		GoodExample: `func greet(u *User) string {
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}`,
+		MinimalFix: "Check pointers for nil before dereferencing, handle each error before overwriting it, convert operands to float before dividing, use `=` instead of `:=` when assigning named returns in defers, and decrement the loop index when shrinking a slice in place.",
+	})
 }

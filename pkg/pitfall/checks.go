@@ -276,11 +276,28 @@ func looksLikePrefixOrSuffixNotCutset(s string) bool {
 	if s == "0123456789" || s == "abcdef" || s == "ABCDEF" {
 		return false
 	}
+	// Case-paired character sets like "VvAaHhZz \t" are intentional cutsets.
+	seenLower := make(map[rune]bool)
+	seenUpper := make(map[rune]bool)
 	letterCount := 0
 	for _, r := range s {
 		if unicode.IsLetter(r) {
 			letterCount++
+			if unicode.IsLower(r) {
+				seenLower[r] = true
+			} else {
+				seenUpper[unicode.ToLower(r)] = true
+			}
 		}
+	}
+	pairedCases := 0
+	for r := range seenLower {
+		if seenUpper[r] {
+			pairedCases++
+		}
+	}
+	if pairedCases >= 2 {
+		return false
 	}
 	return letterCount >= 2
 }

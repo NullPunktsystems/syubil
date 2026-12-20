@@ -181,7 +181,7 @@ var defaultCleanupMethods = map[string]bool{
 }
 
 var defaultPairedMethods = map[string][]string{
-	"Begin":       {"Commit", "Rollback"},
+	"Begin":       {"Commit", "Rollback", "End"},
 	"BeginTx":     {"Commit", "Rollback"},
 	"Acquire":     {"Release"},
 	"Open":        {"Close"},
