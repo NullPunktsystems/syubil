@@ -441,6 +441,7 @@ func signedBoundsLiteral(typ string, minVal, maxVal int64) (string, string, bool
 	}
 }
 
+//syubil:table wrapIntLit | ("int", 42)->"42" | ("int64", -1)->"int64(-1)" | ("int32", 0)->"int32(0)"
 func wrapIntLit(typ string, v int64) string {
 	if typ == "int" {
 		return strconv.FormatInt(v, 10)
@@ -627,6 +628,7 @@ func generatePointerVectors(ptrType, elemType string) []Vector {
 	return out
 }
 
+//syubil:table defaultElemLiteral | ("float64")->"0.0" | ("int")->"0" | ("bool")->"false" | ("unknown")->""
 func defaultElemLiteral(elemType string) string {
 	switch elemType {
 	case "float64", "float32":

@@ -39,6 +39,7 @@ type Options struct {
 	Patterns       []string
 	EmitDirectives bool
 	Write          bool
+	Verify         bool
 }
 
 // TestEntry records the audit classification of a single Test* function.
@@ -69,10 +70,12 @@ type FileSummary struct {
 
 // MigrationEdit describes directives to insert above a target function in a .go file.
 type MigrationEdit struct {
-	TargetFile string   `json:"target_file"`
-	FuncName   string   `json:"func_name"`
-	Directives []string `json:"directives"`
-	Applied    bool     `json:"applied"`
+	TargetFile  string   `json:"target_file"`
+	FuncName    string   `json:"func_name"`
+	Directives  []string `json:"directives"`
+	Applied     bool     `json:"applied"`
+	Verified    bool     `json:"verified,omitempty"`
+	VerifyError string   `json:"verify_error,omitempty"`
 }
 
 // Report is the workspace-wide output of `syubil test-audit`.
@@ -89,6 +92,8 @@ type Report struct {
 	ReplaceableTestsPct float64         `json:"replaceable_tests_pct"`
 	ReplaceableFilesPct float64         `json:"replaceable_files_pct"`
 	Migrations          []MigrationEdit `json:"migrations,omitempty"`
+	VerifiedMigrations  int             `json:"verified_migrations,omitempty"`
+	FailedMigrations    int             `json:"failed_migrations,omitempty"`
 	ElapsedMs           float64         `json:"elapsed_ms"`
 }
 
@@ -181,7 +186,7 @@ func Run(opts Options) (*Report, error) {
 		rep.ReplaceableFilesPct = float64(rep.ReplaceableFiles) * 100.0 / float64(rep.TotalFiles)
 	}
 
-	if opts.EmitDirectives || opts.Write {
+	if opts.EmitDirectives || opts.Write || opts.Verify {
 		keys := make([]string, 0, len(migMap))
 		for k := range migMap {
 			keys = append(keys, k)
@@ -194,6 +199,9 @@ func Run(opts Options) (*Report, error) {
 			if err := applyMigrations(rep.Migrations); err != nil {
 				return rep, err
 			}
+		}
+		if opts.Verify && len(rep.Migrations) > 0 {
+			rep.VerifiedMigrations, rep.FailedMigrations = verifyMigrations(rep.Migrations)
 		}
 	}
 

@@ -8,7 +8,11 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"strings"
+
+	"github.com/NullPunktsystems/syubil/pkg/fasteval"
+	"github.com/NullPunktsystems/syubil/pkg/testspec"
 )
 
 // applyMigrations inserts suggested //syubil:* directives directly above target
@@ -84,4 +88,83 @@ func applyMigrations(edits []MigrationEdit) error {
 		}
 	}
 	return nil
+}
+
+// verifyMigrations runs fail-closed fasteval verification on every migrated
+// directive before reporting that replaced manual tests are safe to delete.
+func verifyMigrations(edits []MigrationEdit) (verified, failed int) {
+	envCache := make(map[string]*fasteval.PackageEnv)
+	opts := fasteval.DefaultOptions()
+
+	loadEnv := func(pkgDir string) *fasteval.PackageEnv {
+		if env, ok := envCache[pkgDir]; ok {
+			return env
+		}
+		entries, err := os.ReadDir(pkgDir)
+		if err != nil {
+			return nil
+		}
+		fset := token.NewFileSet()
+		var files []*ast.File
+		pkgName := ""
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(fset, filepath.Join(pkgDir, e.Name()), nil, parser.ParseComments)
+			if err != nil || f.Name == nil {
+				continue
+			}
+			if pkgName == "" {
+				pkgName = f.Name.Name
+			}
+			files = append(files, f)
+		}
+		env := fasteval.NewPackageEnv(pkgName, files)
+		envCache[pkgDir] = env
+		return env
+	}
+
+	for i := range edits {
+		ed := &edits[i]
+		pkgDir := filepath.Dir(ed.TargetFile)
+		env := loadEnv(pkgDir)
+		if env == nil {
+			ed.Verified = false
+			ed.VerifyError = "unable to load package AST for verification"
+			failed++
+			continue
+		}
+
+		allPass := len(ed.Directives) > 0
+		for _, raw := range ed.Directives {
+			dir, ok, err := testspec.ParseDirectiveLine(raw)
+			if !ok || err != nil {
+				allPass = false
+				ed.VerifyError = fmt.Sprintf("directive parse error (%s): %v", raw, err)
+				break
+			}
+			dir.FuncName = ed.FuncName
+			dir.File = ed.TargetFile
+			res := fasteval.EvalDirective(env, dir, opts)
+			if res.Status != fasteval.StatusPass {
+				allPass = false
+				if res.Status == fasteval.StatusFail {
+					ed.VerifyError = fmt.Sprintf("directive failed (%s): %s", raw, res.Message)
+				} else {
+					ed.VerifyError = fmt.Sprintf("directive requires manual/overlay verification (%s): %s", raw, res.FallbackReason)
+				}
+				break
+			}
+		}
+
+		if allPass {
+			ed.Verified = true
+			verified++
+		} else {
+			ed.Verified = false
+			failed++
+		}
+	}
+	return verified, failed
 }

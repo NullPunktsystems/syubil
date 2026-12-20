@@ -105,9 +105,14 @@ func TestFileIOIntegration(t *testing.T) {
 		Patterns:       []string{"."},
 		EmitDirectives: true,
 		Write:          true,
+		Verify:         true,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+	if rep.VerifiedMigrations != 2 || rep.FailedMigrations != 0 {
+		t.Fatalf("expected 2 verified migrations, 0 failed; got verified=%d failed=%d migrations=%+v",
+			rep.VerifiedMigrations, rep.FailedMigrations, rep.Migrations)
 	}
 
 	if rep.TotalTests != 5 {

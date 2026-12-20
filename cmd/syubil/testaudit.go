@@ -17,6 +17,7 @@ func runTestAudit(args []string) int {
 	emitDirectives := fs.Bool("emit-directives", false, "print suggested //syubil:case / //syubil:table replacements")
 	migrate := fs.Bool("migrate", false, "preview inline directive migration edits (combine with --write to apply)")
 	write := fs.Bool("write", false, "write migrated //syubil:* directives into target .go files")
+	verify := fs.Bool("verify", false, "fail-closed verify migrated directives via fasteval before recommending deletion")
 	jsonOut := fs.Bool("json", false, "emit JSON report")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -37,6 +38,7 @@ func runTestAudit(args []string) int {
 		Patterns:       patterns,
 		EmitDirectives: *emitDirectives || *migrate,
 		Write:          *write,
+		Verify:         *verify,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "syubil test-audit: %v\n", err)
@@ -76,7 +78,7 @@ func runTestAudit(args []string) int {
 		}
 	}
 
-	if (*emitDirectives || *migrate || *write) && len(rep.Migrations) > 0 {
+	if (*emitDirectives || *migrate || *write || *verify) && len(rep.Migrations) > 0 {
 		fmt.Println("\nSuggested Inline Directives:")
 		for _, m := range rep.Migrations {
 			rel, rerr := filepath.Rel(wd, m.TargetFile)
@@ -87,10 +89,20 @@ func runTestAudit(args []string) int {
 			if m.Applied {
 				status = "written"
 			}
+			if *verify {
+				if m.Verified {
+					status += ", verified: safe to delete replaced test"
+				} else {
+					status += ", UNVERIFIED: keep manual test (" + m.VerifyError + ")"
+				}
+			}
 			fmt.Printf("  %s :: func %s [%s]\n", rel, m.FuncName, status)
 			for _, d := range m.Directives {
 				fmt.Printf("    %s\n", d)
 			}
+		}
+		if *verify {
+			fmt.Printf("\nVerification Summary: %d verified, %d unverified\n", rep.VerifiedMigrations, rep.FailedMigrations)
 		}
 	}
 
