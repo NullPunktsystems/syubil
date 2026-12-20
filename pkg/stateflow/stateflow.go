@@ -292,6 +292,7 @@ func analyzeFunc(fset *token.FileSet, pkgName string, fn *ast.FuncDecl) []report
 	}
 
 	walkBlock(fn.Body.List)
+	out = append(out, checkLostOuterShadowing(fset, pkgName, fnName, fn)...)
 	return out
 }
 

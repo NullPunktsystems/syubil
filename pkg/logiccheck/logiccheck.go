@@ -198,6 +198,7 @@ func checkFuncLogic(fset *token.FileSet, pkgName, fnName string, body *ast.Block
 			}
 		case *ast.BinaryExpr:
 			out = append(out, checkBinaryLogic(fset, pkgName, fnName, x, floatVars)...)
+			out = append(out, checkBitwiseAndShift(fset, pkgName, fnName, x)...)
 		}
 		return true
 	})
@@ -407,26 +408,18 @@ func isImpossibleAndBounds(op1 token.Token, n1 int64, op2 token.Token, n2 int64)
 }
 
 func isTautologicalOrBounds(op1 token.Token, n1 int64, op2 token.Token, n2 int64) bool {
-	// x <= n1 || x >= n2 covers all integers when n1 >= n2 - 1.
-	var upTo int64
-	switch op1 {
-	case token.LSS:
-		upTo = n1 - 1
-	case token.LEQ:
-		upTo = n1
-	default:
+	// Require strictly overlapping bounds (n1 > n2) so float checks like
+	// `alpha <= 0 || alpha >= 1` are never misclassified as integer tautologies.
+	if op1 != token.LSS && op1 != token.LEQ {
 		return false
 	}
-	var from int64
-	switch op2 {
-	case token.GTR:
-		from = n2 + 1
-	case token.GEQ:
-		from = n2
-	default:
+	if op2 != token.GTR && op2 != token.GEQ {
 		return false
 	}
-	return upTo >= from-1
+	if op1 == token.LEQ && op2 == token.GEQ {
+		return n1 >= n2
+	}
+	return n1 > n2
 }
 
 func parseVarConstCmp(be *ast.BinaryExpr) (string, token.Token, int64, bool) {

@@ -315,10 +315,12 @@ type fieldUsage struct {
 }
 
 type structUsage struct {
-	name            string
-	fields          map[string]*fieldUsage
-	hasUnkeyedLit   bool
-	instantiated    bool
+	name          string
+	fields        map[string]*fieldUsage
+	hasUnkeyedLit bool
+	hasAnyTag     bool
+	escapedByAddr bool
+	instantiated  bool
 }
 
 func checkDeadStructFields(fset *token.FileSet, pkgName string, files []*ast.File) []report.Finding {
@@ -348,6 +350,9 @@ func checkDeadStructFields(fset *token.FileSet, pkgName string, files []*ast.Fil
 						continue // embedded field
 					}
 					tagged := fld.Tag != nil && strings.TrimSpace(fld.Tag.Value) != ""
+					if tagged {
+						su.hasAnyTag = true
+					}
 					zeroOK := isZeroUsableFieldType(typeBaseName(fld.Type))
 					for _, nm := range fld.Names {
 						if nm.Name == "_" || isExported(nm.Name) {
@@ -392,7 +397,7 @@ func checkDeadStructFields(fset *token.FileSet, pkgName string, files []*ast.Fil
 
 	for _, sname := range structNames {
 		su := structs[sname]
-		if !su.instantiated || su.hasUnkeyedLit {
+		if !su.instantiated || su.hasUnkeyedLit || su.hasAnyTag || su.escapedByAddr {
 			continue
 		}
 		fnames := make([]string, 0, len(su.fields))
@@ -499,24 +504,34 @@ func trackStructUsageInBody(body *ast.BlockStmt, varTypes map[string]string, str
 
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.CallExpr:
+			// Detect pointer-to-struct passed to Unmarshal/Decode/Read/Scan.
+			if isDecodeLikeCall(x) {
+				for _, arg := range x.Args {
+					if su := structFromArg(arg, varTypes, structs); su != nil {
+						su.escapedByAddr = true
+					}
+				}
+			}
 		case *ast.CompositeLit:
+			// Handle slice/map composite literals containing unkeyed element literals: []myStruct{{a, b}}.
+			if at, ok := x.Type.(*ast.ArrayType); ok {
+				if su := structs[typeBaseName(at.Elt)]; su != nil {
+					su.instantiated = true
+					for _, elt := range x.Elts {
+						if inner, ok := elt.(*ast.CompositeLit); ok {
+							recordCompositeLitElts(inner, su)
+						}
+					}
+				}
+			}
 			tn := typeBaseName(x.Type)
 			su := structs[tn]
 			if su == nil {
 				return true
 			}
 			su.instantiated = true
-			for _, elt := range x.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if keyID, ok := kv.Key.(*ast.Ident); ok {
-						if fu := su.fields[keyID.Name]; fu != nil {
-							fu.writes++
-						}
-					}
-				} else {
-					su.hasUnkeyedLit = true
-				}
-			}
+			recordCompositeLitElts(x, su)
 		case *ast.AssignStmt:
 			for _, lhs := range x.Lhs {
 				if sel, ok := lhs.(*ast.SelectorExpr); ok {
@@ -547,6 +562,11 @@ func trackStructUsageInBody(body *ast.BlockStmt, varTypes map[string]string, str
 			}
 		case *ast.UnaryExpr:
 			if x.Op == token.AND {
+				if id, ok := x.X.(*ast.Ident); ok {
+					if su := structs[varTypes[id.Name]]; su != nil {
+						su.escapedByAddr = true
+					}
+				}
 				if sel, ok := x.X.(*ast.SelectorExpr); ok {
 					if id, ok := sel.X.(*ast.Ident); ok {
 						if su := structs[varTypes[id.Name]]; su != nil {
@@ -595,6 +615,47 @@ func isZeroUsableFieldType(tn string) bool {
 		return true
 	}
 	return false
+}
+
+func recordCompositeLitElts(cl *ast.CompositeLit, su *structUsage) {
+	for _, elt := range cl.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if keyID, ok := kv.Key.(*ast.Ident); ok {
+				if fu := su.fields[keyID.Name]; fu != nil {
+					fu.writes++
+				}
+			}
+		} else {
+			su.hasUnkeyedLit = true
+		}
+	}
+}
+
+func isDecodeLikeCall(ce *ast.CallExpr) bool {
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	switch sel.Sel.Name {
+	case "Unmarshal", "UnmarshalJSON", "UnmarshalText", "UnmarshalBinary",
+		"Decode", "Read", "Scan", "Fscan", "Sscanf", "Fill":
+		return true
+	}
+	return false
+}
+
+func structFromArg(arg ast.Expr, varTypes map[string]string, structs map[string]*structUsage) *structUsage {
+	switch x := arg.(type) {
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			return structFromArg(x.X, varTypes, structs)
+		}
+	case *ast.Ident:
+		return structs[varTypes[x.Name]]
+	case *ast.CompositeLit:
+		return structs[typeBaseName(x.Type)]
+	}
+	return nil
 }
 
 func isExported(name string) bool {

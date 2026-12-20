@@ -204,6 +204,7 @@ func CheckPackages(pkgs []PackageInput, opts Options) []report.Finding {
 	findings = append(findings, mineLockProtection(pkgs, opts)...)
 	findings = append(findings, mineReturnChecks(pkgs, opts)...)
 	findings = append(findings, minePairedCallsAndGuards(pkgs, opts)...)
+	findings = append(findings, mineArgumentSwaps(pkgs, opts)...)
 
 	sortFindings(findings)
 	return findings

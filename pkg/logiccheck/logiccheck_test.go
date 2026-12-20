@@ -218,6 +218,46 @@ func run() int {
 			wantKind:  kindDeadStructField,
 		},
 		{
+			name: "impossible bitmask AND comparison",
+			src: `package sample
+func f(x int) bool {
+	return (x & 0x0f) == 0x10
+}
+`,
+			wantCount: 1,
+			wantKind:  kindImpossibleBitmask,
+		},
+		{
+			name: "constant bitmask OR comparison",
+			src: `package sample
+func f(x int) bool {
+	return (x | 0x04) == 0
+}
+`,
+			wantCount: 1,
+			wantKind:  kindImpossibleBitmask,
+		},
+		{
+			name: "power XOR trap",
+			src: `package sample
+func f() int {
+	return 10 ^ 6
+}
+`,
+			wantCount: 1,
+			wantKind:  kindPowerXOR,
+		},
+		{
+			name: "invalid shift count >= 64",
+			src: `package sample
+func f(x uint64) uint64 {
+	return x << 64
+}
+`,
+			wantCount: 1,
+			wantKind:  kindBadShift,
+		},
+		{
 			name: "disabled rule produces no findings",
 			src: `package sample
 func f(x int) bool { return x == x }

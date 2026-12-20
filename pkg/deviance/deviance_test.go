@@ -202,6 +202,28 @@ func buggy() { save(5) }
 			wantCount: 0,
 		},
 		{
+			name: "argument name swap detected",
+			src: `package sample
+func resize(width, height int) int { return width * height }
+func caller(width, height int) int {
+	return resize(height, width)
+}
+`,
+			wantCount: 1,
+			wantKind:  kindArgSwap,
+			wantSub:   "swapped arguments",
+		},
+		{
+			name: "symmetric function not flagged for arg swap",
+			src: `package sample
+func compare(left, right int) int { return left - right }
+func caller(left, right int) int {
+	return compare(right, left)
+}
+`,
+			wantCount: 0,
+		},
+		{
 			name: "disabled rule produces no findings",
 			src: `package sample
 func save(x int) error { return nil }

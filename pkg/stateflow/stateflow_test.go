@@ -171,6 +171,36 @@ func filter(s []int) []int {
 			wantCount: 0,
 		},
 		{
+			name: "lost outer variable shadowing in if block",
+			src: `package sample
+func load(flag bool) int {
+	total := 0
+	if flag {
+		total := 42
+		_ = total
+	}
+	return total
+}
+`,
+			wantCount: 1,
+			wantKind:  kindShadowedVar,
+			wantSub:   `"total"`,
+		},
+		{
+			name: "shadowed var in early-return branch is clean",
+			src: `package sample
+func load(flag bool) int {
+	total := 0
+	if flag {
+		total := 42
+		return total
+	}
+	return total
+}
+`,
+			wantCount: 0,
+		},
+		{
 			name: "disabled rule produces no findings",
 			src: `package sample
 func ratio(a, b int) float64 { return float64(a / b) }
