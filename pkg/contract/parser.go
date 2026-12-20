@@ -79,6 +79,11 @@ func ParseDirectiveLine(line string) (Directive, bool, error) {
 	}
 
 	switch name {
+	case "case", "error_case", "table", "prop", "roundtrip", "idempotent",
+		"state_machine", "scenario", "method", "ignore", "ignore-file",
+		"ignore-secret", "no_alloc", "zero_alloc":
+		// Non-contract syubil directives owned by pkg/testspec, pkg/config, or pkg/alloccheck.
+		return Directive{}, false, nil
 	case "requires":
 		dir.Kind = KindRequires
 	case "ensures":

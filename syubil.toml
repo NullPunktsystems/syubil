@@ -60,9 +60,45 @@ cgo_enabled = false
 check_home_path = true
 
 [rules]
-# Keep heuristic infer rules advisory while all security, concurrency, contract,
-# architecture, lineguard, and secretscan gates remain fail-closed errors.
+# Keep heuristic infer & statistical rules advisory while all security, concurrency,
+# contract, architecture, lineguard, and secretscan gates remain fail-closed errors.
 SYUBIL001 = { enabled = true, severity = "warning" }
 SYUBIL002 = { enabled = true, severity = "warning" }
 SYUBIL004 = { enabled = true, severity = "warning" }
 SYUBIL005 = { enabled = true, severity = "warning" }
+SYUBIL036 = { enabled = true, severity = "warning" }
+SYUBIL037 = { enabled = true, severity = "warning" }
+SYUBIL038 = { enabled = true, severity = "warning" }
+SYUBIL039 = { enabled = true, severity = "warning" }
+SYUBIL040 = { enabled = true, severity = "warning" }
+
+[perf]
+use_fast_parse = true
+cache_version = 2
+mtime_shortcut = true
+dep_invalidation = true
+share_workspace = true
+
+[deviance]
+enabled = true
+min_samples = 3
+min_confidence = 0.80
+
+[typestate]
+enabled = true
+auto_discover = true
+
+[suppress]
+require_reason = true
+forbid_rules = ["SYUBIL016"]
+
+[report]
+format = "terminal"
+show_snippets = true
+group_by = "file"
+
+[lsp]
+debounce_ms = 150
+hover_proofs = true
+code_actions = true
+inlay_contracts = true

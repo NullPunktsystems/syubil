@@ -92,6 +92,10 @@ func (c *Config) ApplyRuleFilters(findings []report.Finding) []report.Finding {
 		if f.File != "" && c.IsExcluded(f.File) {
 			continue
 		}
+		if f.Status == report.StatusProved {
+			out = append(out, f)
+			continue
+		}
 		id := strings.ToUpper(strings.TrimSpace(f.RuleID))
 		if id != "" {
 			if !c.RuleEnabled(id, f.File) {

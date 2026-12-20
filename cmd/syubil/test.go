@@ -197,19 +197,21 @@ func runTest(args []string) int {
 	// Stage 3: Batched Cached AutoTest v2 (runs when --auto-test, --no-manual, or FastEval had fallbacks).
 	var autoRep *autotest.Report
 	if *autoTestFlag || *noManual || feFallbacks > 0 {
-		autoCacheDir := ""
-		if !cfg.NoCache && cfg.CacheDir != "" {
-			autoCacheDir = filepath.Join(cfg.CacheDir, "autotest")
+		autoOpts := autotest.OptionsFromConfig(wd, paths, autotest.ConfigInput{
+			Enabled:   cfg.Autotest.Enabled,
+			Race:      useRace,
+			MaxCases:  cfg.Autotest.MaxCasesPerFunc,
+			TimeoutMS: cfg.Autotest.TimeoutSec * 1000,
+			NoCache:   cfg.NoCache || !cfg.Autotest.Cache,
+		})
+		if autoOpts.CacheDir == "" && !cfg.NoCache && cfg.CacheDir != "" {
+			autoOpts.CacheDir = filepath.Join(cfg.CacheDir, "autotest")
+		}
+		if autoOpts.Timeout <= 0 {
+			autoOpts.Timeout = 15 * time.Second
 		}
 		var aerr error
-		autoRep, aerr = autotest.Run(autotest.Options{
-			WorkDir:  wd,
-			Patterns: paths,
-			Race:     useRace,
-			Timeout:  15 * time.Second,
-			CacheDir: autoCacheDir,
-			NoCache:  cfg.NoCache,
-		})
+		autoRep, aerr = autotest.Run(autoOpts)
 		if aerr != nil {
 			fmt.Fprintf(os.Stderr, "syubil test: auto-test stage: %v\n", aerr)
 		}

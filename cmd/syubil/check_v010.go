@@ -193,7 +193,7 @@ func applyV010PostFilters(rep *report.Report, cfg *config.Config, wd string) {
 	}
 	filtered := cfg.ApplyRuleFilters(rep.Findings)
 
-	// Load raw source only for files that have findings to honor //syubil:ignore directives.
+	// Load raw source only for files that have findings to honor inline ignore directives.
 	fileSources := make(map[string][]byte)
 	for _, f := range filtered {
 		if f.File == "" {

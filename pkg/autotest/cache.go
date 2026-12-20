@@ -52,7 +52,8 @@ func loadCacheEntry(cacheDir, hash string) (cacheEntry, bool) {
 	if cacheDir == "" || hash == "" {
 		return cacheEntry{}, false
 	}
-	data, err := os.ReadFile(filepath.Join(cacheDir, hash+".json"))
+	safeHash := filepath.Base(hash)
+	data, err := os.ReadFile(filepath.Join(cacheDir, safeHash+".json"))
 	if err != nil {
 		return cacheEntry{}, false
 	}
@@ -78,8 +79,9 @@ func saveCacheEntry(cacheDir, hash string, ce cacheEntry) {
 	if err != nil {
 		return
 	}
-	tmp := filepath.Join(cacheDir, hash+".tmp")
-	dst := filepath.Join(cacheDir, hash+".json")
+	safeHash := filepath.Base(hash)
+	tmp := filepath.Join(cacheDir, safeHash+".tmp")
+	dst := filepath.Join(cacheDir, safeHash+".json")
 	if err := os.WriteFile(tmp, data, 0o644); err == nil {
 		_ = os.Rename(tmp, dst)
 	}

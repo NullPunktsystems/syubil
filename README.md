@@ -5,18 +5,18 @@
 <h1 align="center">Syubil (슈빌)</h1>
 
 <p align="center">
-  <strong>Pure-Go static contract verifier, 35-rule orthogonal security/concurrency/FFI/lifecycle/policy analyzer, zero-annotation call-graph summary inference, tiered <code>go/types</code> resolver, differential equivalence &amp; auto-test runner, and Git hook/verify orchestrator.</strong>
+  <strong>Pure-Go static contract verifier, 40-rule orthogonal bug/security/concurrency/typestate/dataflow analyzer, zero-boilerplate inline test evaluator (<code>fasteval</code>), batched cached <code>auto-test</code> v2, rich <code>syubil.toml</code> v2 &amp; <code>syubil.rules.json</code> v3 policy ecosystem, and Git hook/verify orchestrator.</strong>
 </p>
 
 <p align="center">
-  Apache 2.0 &middot; Zero external dependencies &middot; <code>CGO_ENABLED=0</code> &middot; 35 Orthogonal Rules (<code>SYUBIL001</code>..<code>SYUBIL035</code>) &middot; 20 CLI Commands
+  Apache 2.0 &middot; Zero external dependencies &middot; <code>CGO_ENABLED=0</code> &middot; 40 Orthogonal Rules (<code>SYUBIL001</code>..<code>SYUBIL040</code>) &middot; 22 CLI Commands &middot; 9 Profiles
 </p>
 
 ---
 
 ## Overview
 
-Syubil (`슈빌`) v0.9.0 is a pure-Go (`CGO_ENABLED=0`, zero external dependencies) static verifier, behavioral property runner, and verification orchestrator for Go repositories. It combines an exact-rational (`*big.Rat`) octagonal/linear SMT contract checker with 35 non-overlapping static rules (`SYUBIL001`..`SYUBIL035`), zero-annotation bottom-up call-graph summary inference (`pkg/infer`), bounded symbolic loop unrolling, a struct lifecycle state-machine verifier (`SYUBIL035`), an optional tiered `go/types` resolver (`--typed`), a composable `syubil.rules.json` v2 policy engine, differential refactor equivalence (`syubil diff --equiv`), and SMT-driven boundary/race test synthesis (`syubil auto-test`). Standard Go doc comments optionally declare function contracts checked directly from source without compiling test binaries or shipping C/C++ solvers:
+Syubil (`슈빌`) v0.10.0 is a pure-Go (`CGO_ENABLED=0`, zero external dependencies) static verifier, zero-boilerplate inline test evaluator, and verification orchestrator for Go repositories. It combines an exact-rational (`*big.Rat` with `noscan` `int64` fast-path) octagonal/linear SMT contract checker with 40 non-overlapping static rules (`SYUBIL001`..`SYUBIL040`), zero-annotation cross-package call-graph summary inference (`pkg/infer`), Engler-style statistical deviant-behavior mining (`SYUBIL036`), structural logic &amp; enum exhaustiveness checking (`SYUBIL037`), universal resource typestate automata (`SYUBIL038`), subtle Go semantics pitfalls (`SYUBIL039`), CFG dataflow anomalies (`SYUBIL040`), zero-compiler microsecond inline test evaluation (`pkg/fasteval`), batched cached `syubil auto-test` v2, and `syubil test-audit`. Standard Go doc comments optionally declare function contracts and inline tests checked directly from source without compiling test binaries or shipping C/C++ solvers:
 
 ```go
 // Clamp restricts x to [lo, hi], returning lo if x is NaN or infinite.
@@ -77,7 +77,7 @@ Syubil is a practical build-time static verifier, not a mechanized theorem prove
 | `//syubil:no_overflow` | Checks signed/unsigned integer arithmetic and narrowing casts for overflow or truncation. |
 | `//syubil:no_alloc` / `//syubil:zero_alloc` | Flags heap-allocating operations inside annotated functions (`SYUBIL011`). |
 
-## Full 35-Rule Orthogonal Catalog (`SYUBIL001`..`SYUBIL035`)
+## Full 40-Rule Orthogonal Catalog (`SYUBIL001`..`SYUBIL040`)
 
 Every rule has a single authoritative owner with zero duplicate detections across packages. See [docs/RULES.md](docs/RULES.md) for root causes, CWE mappings, and examples, or run `syubil explain <RULE_ID>`.
 
@@ -118,8 +118,13 @@ Every rule has a single authoritative owner with zero duplicate detections acros
 | `SYUBIL033` | Nil Safety | `pkg/nilflow` | Typed-nil interface trap, dereference after `if x == nil` without exit, inferred interprocedural nil return/param hazards, write to uninitialized nil map, literal `nil` `context.Context` |
 | `SYUBIL034` | Correctness | `pkg/structcheck` | Shadowed `err` hiding outer return, unkeyed external struct literals, and range-loop mutation hazards |
 | `SYUBIL035` | Lifecycle | `pkg/lifecycle` | Stateful struct double-close channel panic, post-close use-after-close mutation, incomplete `Reset()` field drift, and uninitialized struct map write hazard |
+| `SYUBIL036` | Statistical / Deviance | `pkg/deviance` | Engler-style outlier mining: deviant lock protection, unchecked error/nil outliers, missing paired calls/guards, and inverted parameter-name swaps |
+| `SYUBIL037` | Logic &amp; Symmetry | `pkg/logiccheck` | Identical branches, duplicate conditions/cases, self-compare/assign, copy-paste symmetry bugs, impossible bitmasks/power-XOR (`2 ^ N`), non-exhaustive `iota` switches, lost value-receiver mutations, dead struct fields |
+| `SYUBIL038` | Typestate / Protocol | `pkg/typestate` | Universal resource &amp; protocol automaton (auto-discovers `Close`/`Release`/`Free`/`Stop`/`Cancel`/`Unlock`/`Begin+Commit` + custom pairs): leaks, double-close, use-after-close |
+| `SYUBIL039` | Go Pitfalls | `pkg/pitfall` | 15 subtle Go traps: zero-len `copy`, `TrimLeft/Right` cutset misuse, `http.Error` missing `return`, `os.Exit` with `defer`, misplaced `recover()`, `errors.As` target, `sort.Slice` `<=`, JSON tag traps, busy-spin `select`, nil channel deadlock, bad `regexp`, `fmt` verb mismatch, raw nanosecond `time.Sleep(100)`, non-deterministic map first-key return |
+| `SYUBIL040` | CFG Dataflow | `pkg/stateflow` | Use-before-nil-check, overwritten unchecked `err`, single-iteration loops, truncating int-div cast to float, defer-shadowed named return `err`, loop-index slice shrink, lost outer-var shadowing, unchecked `Index() == -1` slice panic, mismatched `Lock`/`RLock` vs `Unlock`/`RUnlock` |
 
-## CLI Command Suite (20 Commands)
+## CLI Command Suite (22 Commands)
 
 Install or build with pure Go (`CGO_ENABLED=0`):
 
@@ -131,11 +136,13 @@ CGO_ENABLED=0 go install github.com/NullPunktsystems/syubil/cmd/syubil@latest
 | :--- | :--- |
 | `syubil verify [--mode pre-commit\|verify\|full\|release]` | Parallel verification orchestrator (gitguard, lineguard, secretscan, policy, archcheck, static checks, tests, binary-audit, fuzz burst, external gates) writing `.git/syubil-stamps/<HEAD>.json` on PASS. |
 | `syubil hook <pre-commit\|pre-push>` | Fast Git hooks: staged secret/lineguard/policy/protected-path checks on pre-commit, branch policy + millisecond fail-closed stamp verification on pre-push. |
-| `syubil policy <validate\|check\|explain\|schema\|init>` | Validates, executes, or explains `syubil.rules.json` v1/v2 policies (`extends`, presets), exports JSON Schema Draft 2020-12 (`schema`), or scaffolds templates (`init --v2 --preset ...`). |
+| `syubil config <show\|validate\|schema\|profiles\|diff>` | Inspects effective `syubil.toml` v2 config (`extends`, 9 profiles, 14 sections, `SYUBIL_*` env, `--set`), validates with Levenshtein typo hints, or exports JSON Schema Draft 2020-12. |
+| `syubil policy <validate\|check\|explain\|schema\|init>` | Validates, executes, or explains `syubil.rules.json` v1/v2/v3 policies (`extends`, `custom_typestates`, `custom_taint`, `must_follow`, `forbid_ast_patterns`, presets), exports JSON Schema, or scaffolds templates. |
 | `syubil binary-audit` | Builds configured `[[binary]]` targets to temp files, scans raw bytes for required/forbidden strings and home-path leaks, and cleans up temp binaries. |
-| `syubil check ./...` | Run formal contract checks + 35 orthogonal static rules (`--typed` for `go/types`, `--format terminal\|json\|sarif\|junit\|github`, `--baseline`, `--workers`). |
-| `syubil test ./...` | Two-stage runner: static checks + contract-guided property tests + parallel `go test -race`. |
-| `syubil auto-test [--dry-run] [--race] ./...` | SMT-driven boundary, auto-discovered round-trip/idempotence, and struct lifecycle test synthesizer executed via clean `go test -overlay` (zero working-tree edits). |
+| `syubil check ./...` | Run formal contract checks + 40 orthogonal static rules (`--typed`, `--set`, `--group-by`, `--max-findings`, `--show-fixes`, `--format terminal\|json\|sarif\|junit\|github`, `--baseline`, `--workers`). |
+| `syubil test ./...` | 4-stage unified pipeline: Static Checks -> FastEval Inline Specs (`--inline-only`) -> Batched Cached AutoTest v2 (`--auto-test`, `--no-manual`) -> Manual `*_test.go` + `--replace-report`. |
+| `syubil auto-test [--dry-run] [--race] ./...` | Single batched multi-package `go test -overlay` SMT-branch, round-trip, algebraic, zero-value, and lifecycle test synthesizer with SHA-256 incremental result cache. |
+| `syubil test-audit [--emit-directives] [--migrate --verify]` | Classifies every `Test*` in `*_test.go` (`PROVED_STATIC`, `COVERED_AUTOTEST`, `CONVERTIBLE_INLINE`, `KEEP_MANUAL`) and migrates pure unit/table/scenario tests to inline `//syubil:*` directives. |
 | `syubil mutate ./...` | Pure-Go AST mutation testing engine measuring real test suite kill rate. |
 | `syubil diff --base origin/main [--equiv]` | Git-diff scoped verification reporting only new findings on changed lines/functions, plus `--equiv` differential behavioral equivalence checking on changed pure functions. |
 | `syubil fuzz [--run --fuzztime=2s] ./...` | SMT-seeded native Go `Fuzz*` test generator and bounded parallel native fuzz burst runner (`--run`). |
@@ -143,12 +150,12 @@ CGO_ENABLED=0 go install github.com/NullPunktsystems/syubil/cmd/syubil@latest
 | `syubil watch ./...` | Incremental file-watcher daemon re-verifying changed packages in milliseconds. |
 | `syubil doctor` | Environment, config, toolchain, and cache health diagnostic check. |
 | `syubil lsp` | Zero-dependency JSON-RPC 2.0 LSP server (`publishDiagnostics` + live `PROVED`/`FAILED` contract hover). |
-| `syubil explain <RULE_ID>` | Detailed root cause, proof trace, CWE mapping, and bad/good Go snippets for `SYUBIL001`..`SYUBIL035`. |
+| `syubil explain [--category CAT] <RULE_ID>` | Detailed root cause, proof trace, CWE mapping, effective `[rules.<ID>]` config params, and bad/good Go snippets for `SYUBIL001`..`SYUBIL040`. |
 | `syubil bench` | Deterministic benchmark regression and allocation-budget gate (Welch t-test + `max_allocs_per_op`). |
 | `syubil cov` | Unified contract-check + Go `coverprofile` assurance engine with zero-dep SVG badge generation. |
 | `syubil baseline` | Content-fingerprinted `.syubil-baseline.json` manager (`--update`, `--ratchet`). |
 | `syubil compat <old> <new>` | Public Go API semantic-versioning breaking-change diff (`SYUBIL026`). |
-| `syubil init` | Scaffolds `syubil.toml` and `.github/workflows/syubil.yml` SARIF CI gate. |
+| `syubil init [--profile P] [--rules-v3] [--preset P] [--zero-test]` | Scaffolds `syubil.toml` v2 (9 profiles), `syubil.rules.json` v3, and `.github/workflows/syubil.yml` SARIF CI gate. |
 
 ## Project-Wide Hard Rules (`syubil.rules.json`, `SYUBIL032`)
 

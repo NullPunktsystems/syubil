@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/NullPunktsystems/syubil/pkg/autotest"
+	"github.com/NullPunktsystems/syubil/pkg/config"
 )
 
 func runAutoTest(args []string) int {
@@ -36,17 +37,32 @@ func runAutoTest(args []string) int {
 		patterns = []string{"./..."}
 	}
 
-	rep, err := autotest.Run(autotest.Options{
-		WorkDir:  wd,
-		Patterns: patterns,
-		DryRun:   *dryRun,
-		Race:     *race,
-		Timeout:  *timeout,
-		MaxCases: *maxCases,
-		CacheDir: *cacheDir,
-		NoCache:  *noCache,
-		NoInline: *noInline,
-	})
+	var opts autotest.Options
+	if cfg, _, cfgErr := config.Discover(wd); cfgErr == nil && cfg != nil {
+		opts = autotest.OptionsFromConfig(wd, patterns, autotest.ConfigInput{
+			Enabled:   cfg.Autotest.Enabled,
+			Race:      cfg.Autotest.Race,
+			MaxCases:  cfg.Autotest.MaxCasesPerFunc,
+			TimeoutMS: cfg.Autotest.TimeoutSec * 1000,
+			CacheDir:  cfg.CacheDir,
+			NoCache:   cfg.NoCache || !cfg.Autotest.Cache,
+		})
+	} else {
+		opts = autotest.Options{WorkDir: wd, Patterns: patterns}
+	}
+	opts.DryRun = *dryRun
+	opts.Race = *race
+	opts.Timeout = *timeout
+	opts.MaxCases = *maxCases
+	if *cacheDir != "" {
+		opts.CacheDir = *cacheDir
+	}
+	if *noCache {
+		opts.NoCache = true
+	}
+	opts.NoInline = *noInline
+
+	rep, err := autotest.Run(opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "syubil auto-test: %v\n", err)
 		return 2

@@ -104,7 +104,7 @@ func (s *Server) computeCodeActions(params CodeActionParams) []CodeAction {
 		}
 	}
 
-	actions := make([]CodeAction, 0, len(diags)*2)
+	actions := make([]CodeAction, 0, len(diags))
 	for _, d := range diags {
 		ruleCode := normalizeDiagnosticRule(d.Code)
 		if ruleCode == "" {
