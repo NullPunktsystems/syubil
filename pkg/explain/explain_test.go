@@ -8,16 +8,16 @@ import (
 	"testing"
 )
 
-func TestAll33RulesCompleteAndFormatted(t *testing.T) {
-	if got := Count(); got != 33 {
-		t.Fatalf("expected 33 documented rules (SYUBIL001..SYUBIL033), got %d", got)
+func TestAll34RulesCompleteAndFormatted(t *testing.T) {
+	if got := Count(); got != 34 {
+		t.Fatalf("expected 34 documented rules (SYUBIL001..SYUBIL034), got %d", got)
 	}
 	all := All()
-	if len(all) != 33 {
-		t.Fatalf("All() len = %d, want 33", len(all))
+	if len(all) != 34 {
+		t.Fatalf("All() len = %d, want 34", len(all))
 	}
 
-	for i := 1; i <= 33; i++ {
+	for i := 1; i <= 34; i++ {
 		wantID := fmt.Sprintf("SYUBIL%03d", i)
 		if all[i-1].ID != wantID {
 			t.Errorf("All()[%d].ID = %q, want %q", i-1, all[i-1].ID, wantID)
@@ -72,6 +72,8 @@ func TestNormalizeAndLookupVariants(t *testing.T) {
 		"syubil032": "SYUBIL032",
 		"33":        "SYUBIL033",
 		"syubil033": "SYUBIL033",
+		"34":        "SYUBIL034",
+		"syubil034": "SYUBIL034",
 	}
 	for in, want := range cases {
 		doc, ok := Lookup(in)
@@ -84,7 +86,7 @@ func TestNormalizeAndLookupVariants(t *testing.T) {
 	}
 
 	listTerm := FormatListTerminal()
-	if !strings.Contains(listTerm, "SYUBIL001") || !strings.Contains(listTerm, "SYUBIL033") {
+	if !strings.Contains(listTerm, "SYUBIL001") || !strings.Contains(listTerm, "SYUBIL034") {
 		t.Error("FormatListTerminal missing boundary rules")
 	}
 	listJSON, err := FormatListJSON()
@@ -92,7 +94,7 @@ func TestNormalizeAndLookupVariants(t *testing.T) {
 		t.Fatalf("FormatListJSON: %v", err)
 	}
 	var parsed []RuleDoc
-	if err := json.Unmarshal(listJSON, &parsed); err != nil || len(parsed) != 33 {
+	if err := json.Unmarshal(listJSON, &parsed); err != nil || len(parsed) != 34 {
 		t.Fatalf("FormatListJSON round-trip failed: len=%d err=%v", len(parsed), err)
 	}
 }
@@ -103,7 +105,7 @@ func TestExplainConcurrentReads(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 1; i <= 33; i++ {
+			for i := 1; i <= 34; i++ {
 				doc, ok := Lookup(fmt.Sprintf("%d", i))
 				if !ok {
 					t.Errorf("goroutine %d failed lookup %d", id, i)

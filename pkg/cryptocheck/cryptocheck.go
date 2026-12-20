@@ -1,11 +1,12 @@
-// Package cryptocheck implements SYUBIL027, a high-signal static cryptography
-// and secret-hygiene prover detecting:
+// Package cryptocheck implements SYUBIL014, a high-signal static cryptography
+// hygiene prover detecting:
 //   - weak cryptographic algorithms (md5, sha1, rc4, des)
 //   - math/rand used for security-sensitive values (secrets, tokens, nonces, keys)
 //   - non-constant-time secret comparisons (==, bytes.Equal instead of subtle.ConstantTimeCompare)
-//   - hardcoded private-key PEMs, AWS/GitHub/Bearer/JWT secrets
 //   - tls.Config{InsecureSkipVerify: true} and MinVersion < TLS 1.2
 //   - zero or constant AEAD/GCM nonces passed to Seal()
+//
+// Hardcoded secret scanning is owned by pkg/secretscan (SYUBIL016).
 package cryptocheck
 
 import (
@@ -26,7 +27,7 @@ import (
 
 const (
 	// RuleCryptoHygiene flags cryptographic weaknesses and secret-hygiene violations.
-	RuleCryptoHygiene = "SYUBIL027"
+	RuleCryptoHygiene = "SYUBIL014"
 )
 
 // AllRuleIDs returns all rule IDs implemented by pkg/cryptocheck in canonical order.

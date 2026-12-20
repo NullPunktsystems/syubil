@@ -274,32 +274,14 @@ func checkSymlinkTOCTOU(fset *token.FileSet, pkgName, fnName string, fd *ast.Fun
 	return findings
 }
 
-// SYUBIL013: Command, SQL, and HTML/XSS Injection Prover.
+// SYUBIL013: Command and HTML/XSS Injection Prover.
+// SQL injection is owned by pkg/sqlcheck (SYUBIL027).
 func checkInjections(fset *token.FileSet, pkgName, fnName string, fd *ast.FuncDecl, im importMap) []report.Finding {
 	var findings []report.Finding
 
-	// Track local variables assigned from fmt.Sprintf or string concatenation with non-literals.
-	dynamicFormatted := make(map[string]string) // var -> hint ("sql" or "dyn")
-
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.AssignStmt:
-			if len(node.Lhs) == 1 && len(node.Rhs) == 1 {
-				if name := exprIdentName(node.Lhs[0]); name != "" && name != "_" {
-					if isDynamicStringBuild(node.Rhs[0], im) {
-						hint := "dyn"
-						if containsSQLKeyword(node.Rhs[0]) {
-							hint = "sql"
-						}
-						dynamicFormatted[name] = hint
-					}
-				}
-			}
-		case *ast.CallExpr:
+		if node, ok := n.(*ast.CallExpr); ok {
 			if f, ok := checkCommandInjection(fset, pkgName, fnName, node, im); ok {
-				findings = append(findings, f)
-			}
-			if f, ok := checkSQLInjection(fset, pkgName, fnName, node, im, dynamicFormatted); ok {
 				findings = append(findings, f)
 			}
 			if f, ok := checkHTMLInjection(fset, pkgName, fnName, node, im); ok {

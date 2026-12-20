@@ -1,6 +1,9 @@
 package lockcheck
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -340,6 +343,97 @@ func (s *S) OK() {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestCheckDirRelativePathsAcrossWorktrees(t *testing.T) {
+	root := t.TempDir()
+	wtA := filepath.Join(root, ".worktrees", "wt-alpha")
+	wtB := filepath.Join(root, ".worktrees", "wt-beta")
+	src := `package sub
+
+import "sync"
+
+type Vault struct {
+	mu sync.RWMutex
+}
+
+func (v *Vault) Outer() {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	v.inner()
+}
+
+func (v *Vault) inner() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+}
+`
+	for _, wt := range []string{wtA, wtB} {
+		subDir := filepath.Join(wt, "pkg", "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", subDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, "vault.go"), []byte(src), 0o600); err != nil {
+			t.Fatalf("write vault.go: %v", err)
+		}
+	}
+
+	repA, err := CheckDir(wtA)
+	if err != nil {
+		t.Fatalf("CheckDir(wtA): %v", err)
+	}
+	repB, err := CheckDir(wtB)
+	if err != nil {
+		t.Fatalf("CheckDir(wtB): %v", err)
+	}
+	if repA.Proved() || repB.Proved() {
+		t.Fatalf("expected re-entrant lock finding in both worktrees")
+	}
+
+	const wantRel = "pkg/sub/vault.go"
+	for name, rep := range map[string]*Report{"wtA": repA, "wtB": repB} {
+		for _, f := range rep.Findings {
+			if filepath.IsAbs(f.File) || strings.Contains(f.File, ".worktrees") || f.File != wantRel {
+				t.Errorf("%s Finding.File = %q, want %q", name, f.File, wantRel)
+			}
+			for _, step := range f.Trace {
+				if filepath.IsAbs(step.File) || strings.Contains(step.File, ".worktrees") || step.File != wantRel {
+					t.Errorf("%s TraceStep.File = %q, want %q", name, step.File, wantRel)
+				}
+			}
+		}
+		for _, rf := range rep.ToReportFindings() {
+			if filepath.IsAbs(rf.File) || strings.Contains(rf.File, ".worktrees") || rf.File != wantRel {
+				t.Errorf("%s report.Finding.File = %q, want %q", name, rf.File, wantRel)
+			}
+			if strings.Contains(rf.Message, ".worktrees") || strings.Contains(rf.Message, root) {
+				t.Errorf("%s report.Finding.Message leaked absolute worktree path: %s", name, rf.Message)
+			}
+		}
+	}
+
+	// Also verify RelativizePaths normalizes absolute paths produced by CheckFiles.
+	absFile := filepath.Join(wtA, "pkg", "sub", "vault.go")
+	fset := token.NewFileSet()
+	astFile, err := parser.ParseFile(fset, absFile, src, 0)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	filesRep := CheckFiles(fset, "sub", []*ast.File{astFile}, nil)
+	filesRep.RelativizePaths(wtA)
+	if len(filesRep.Findings) == 0 {
+		t.Fatalf("expected findings from CheckFiles")
+	}
+	for _, f := range filesRep.Findings {
+		if f.File != wantRel {
+			t.Errorf("RelativizePaths Finding.File = %q, want %q", f.File, wantRel)
+		}
+		for _, step := range f.Trace {
+			if step.File != wantRel {
+				t.Errorf("RelativizePaths TraceStep.File = %q, want %q", step.File, wantRel)
+			}
+		}
+	}
 }
 
 func hasFinding(rep *Report, kind FindingKind) bool {

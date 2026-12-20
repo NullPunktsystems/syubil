@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package depcheck implements SYUBIL031, a pure-Go supply-chain and module
+// Package depcheck implements SYUBIL028, a pure-Go supply-chain and module
 // hygiene prover auditing go.mod, go.sum, and Go AST imports/directives:
 //   - local filesystem `replace` directives in go.mod
 //   - CGO (`import "C"`) in headless / non-allowlisted packages
@@ -28,7 +28,7 @@ import (
 const (
 	// RuleDepHygiene flags supply-chain, CGO, unsafe/linkname, deprecated stdlib,
 	// and go.mod/go.sum hygiene violations.
-	RuleDepHygiene = "SYUBIL031"
+	RuleDepHygiene = "SYUBIL028"
 )
 
 // AllRuleIDs returns all rule IDs implemented by pkg/depcheck in canonical order.

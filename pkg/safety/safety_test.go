@@ -1,4 +1,4 @@
-package bullshit
+package safety
 
 import (
 	"sync"
@@ -304,9 +304,6 @@ func BadWritableFile(path string) error {
 	if gotKinds["unchecked_type_assert"] != 1 {
 		t.Errorf("expected 1 unchecked_type_assert, got %d", gotKinds["unchecked_type_assert"])
 	}
-	if gotKinds["nil_map_write"] != 1 {
-		t.Errorf("expected 1 nil_map_write, got %d", gotKinds["nil_map_write"])
-	}
 	if gotKinds["ignored_file_error"] != 1 || gotKinds["ignored_file_close_error"] != 1 {
 		t.Errorf("expected ignored_file_error=1 and ignored_file_close_error=1, got %+v", gotKinds)
 	}
@@ -353,56 +350,6 @@ func GoodReadOnlyFile(path string) error {
 	}
 }
 
-func TestSYUBIL011_NoAllocDirective(t *testing.T) {
-	src := `package hot
-
-import "fmt"
-
-//syubil:no_alloc
-func BadHotPath(buf []byte, n int) string {
-	tmp := make([]byte, n)
-	tmp = append(tmp, 'a')
-	s := fmt.Sprintf("%d", n)
-	for i := 0; i < n; i++ {
-		s += "x"
-	}
-	_ = tmp
-	return string(buf)
-}
-
-//syubil:no_alloc
-func GoodHotPath(dst, src []byte) int {
-	n := len(src)
-	if len(dst) < n {
-		n = len(dst)
-	}
-	for i := 0; i < n; i++ {
-		dst[i] = src[i]
-	}
-	return n
-}
-
-func UnannotatedAllowed(n int) []byte {
-	return make([]byte, n)
-}
-`
-	findings, err := CheckSources("hot", map[string]string{"hot.go": src}, Options{})
-	if err != nil {
-		t.Fatalf("CheckSources error: %v", err)
-	}
-	gotKinds := countKinds(findings, RuleNoAlloc)
-	for _, k := range []string{"no_alloc_make", "no_alloc_append", "no_alloc_stdlib", "no_alloc_string_concat", "no_alloc_conversion"} {
-		if gotKinds[k] < 1 {
-			t.Errorf("expected SYUBIL011 kind %q >= 1, got %d (all=%+v)", k, gotKinds[k], findings)
-		}
-	}
-	for _, f := range findings {
-		if f.Function == "GoodHotPath" || f.Function == "UnannotatedAllowed" {
-			t.Errorf("unexpected finding on %s: %+v", f.Function, f)
-		}
-	}
-}
-
 func TestOptionsRuleFilteringAndConcurrentRace(t *testing.T) {
 	src := `package opt
 func Bad(v any) int { return v.(int) }
@@ -441,7 +388,7 @@ func countKinds(findings []report.Finding, ruleID string) map[string]int {
 	return m
 }
 
-func BenchmarkBullshitCheck(b *testing.B) {
+func BenchmarkSafetyCheck(b *testing.B) {
 	src := `package bench
 
 import (

@@ -1,4 +1,4 @@
-// Package sqlcheck implements SYUBIL029, a high-signal static SQL injection and
+// Package sqlcheck implements SYUBIL027, a high-signal static SQL injection and
 // database/sql resource-hygiene prover detecting:
 //   - dynamic string concatenation or fmt.Sprintf passed to Query/Exec/QueryRow/Prepare
 //   - unclosed *sql.Rows (missing defer rows.Close() or rows.Close())
@@ -24,7 +24,7 @@ import (
 
 const (
 	// RuleSQLSafety flags SQL injection and database/sql resource hygiene violations.
-	RuleSQLSafety = "SYUBIL029"
+	RuleSQLSafety = "SYUBIL027"
 )
 
 // AllRuleIDs returns all rule IDs implemented by pkg/sqlcheck in canonical order.

@@ -1,0 +1,462 @@
+package fastparse
+
+import (
+	"bufio"
+	"bytes"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// Options controls workspace discovery and parallel AST parsing.
+type Options struct {
+	IncludeTests bool
+	ExcludeGlobs []string
+	Workers      int
+	BuildTags    []string
+	GOOS         string
+	GOARCH       string
+	// SkipDirs names additional directory basenames to skip during WalkDir.
+	SkipDirs map[string]bool
+	// SkipPackage, when non-nil, is invoked per discovered package before
+	// reading or parsing any of its files. Returning true skips parsing that
+	// package (for example, when warm-cached).
+	SkipPackage func(pkgDir string, relFiles []string) bool
+}
+
+// PackageFileList describes a discovered Go package before any source bytes
+// are read or parsed.
+type PackageFileList struct {
+	Dir        string
+	ImportPath string
+	ModuleDir  string
+	ModulePath string
+	RelFiles   []string
+}
+
+// ParsedPackage holds the single-pass parsed ASTs, raw source bytes, and
+// precomputed ImportFlags bitmasks for one Go package.
+type ParsedPackage struct {
+	Dir        string
+	Name       string
+	ImportPath string
+	ModuleDir  string
+	ModulePath string
+	Fset       *token.FileSet
+	Files      []*ast.File
+	FilePaths  []string
+	RelPaths   []string
+	RawSources [][]byte
+	FileFlags  []ImportFlags
+	ImportSet  ImportFlags
+	ParseErrs  []string
+}
+
+// FilterFiles returns only the files in pkg whose precomputed FileFlags match
+// any bit in mask. If the package-level ImportSet does not intersect mask, it
+// returns (nil, nil) in ~2 ns with zero allocations.
+func (p *ParsedPackage) FilterFiles(mask ImportFlags) ([]*ast.File, []string) {
+	if p == nil || p.ImportSet&mask == 0 {
+		return nil, nil
+	}
+	allMatch := true
+	for _, fl := range p.FileFlags {
+		if fl&mask == 0 {
+			allMatch = false
+			break
+		}
+	}
+	if allMatch {
+		return p.Files, p.FilePaths
+	}
+	files := make([]*ast.File, 0, len(p.Files))
+	paths := make([]string, 0, len(p.FilePaths))
+	for i, fl := range p.FileFlags {
+		if fl&mask != 0 {
+			files = append(files, p.Files[i])
+			paths = append(paths, p.FilePaths[i])
+		}
+	}
+	return files, paths
+}
+
+type moduleInfo struct {
+	dir  string
+	path string
+}
+
+// DiscoverPackages walks dir once to discover Go package directories and their
+// candidate .go files without reading or parsing source contents.
+func DiscoverPackages(dir string, opts Options) ([]PackageFileList, error) {
+	absRoot, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	var modules []moduleInfo
+	modSeen := make(map[string]struct{})
+	addMod := func(d string) {
+		if _, ok := modSeen[d]; ok {
+			return
+		}
+		if mp := parseGoModPath(filepath.Join(d, "go.mod")); mp != "" {
+			modSeen[d] = struct{}{}
+			modules = append(modules, moduleInfo{dir: d, path: mp})
+		}
+	}
+
+	// Check enclosing go.mod above absRoot.
+	cur := absRoot
+	for {
+		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
+			addMod(cur)
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+
+	pkgFiles := make(map[string][]string)
+
+	err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != absRoot && shouldSkipDir(name, opts.SkipDirs) {
+				return filepath.SkipDir
+			}
+			if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
+				addMod(path)
+			}
+			return nil
+		}
+		if !strings.HasSuffix(name, ".go") {
+			return nil
+		}
+		if !opts.IncludeTests && strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		pkgDir := filepath.Dir(path)
+		if len(opts.ExcludeGlobs) > 0 && matchesExclude(path, absRoot, opts.ExcludeGlobs) {
+			return nil
+		}
+		pkgFiles[pkgDir] = append(pkgFiles[pkgDir], name)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Sort modules longest-dir-first so nested go.mod wins.
+	sort.Slice(modules, func(i, j int) bool {
+		return len(modules[i].dir) > len(modules[j].dir)
+	})
+
+	dirs := make([]string, 0, len(pkgFiles))
+	for d := range pkgFiles {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+
+	out := make([]PackageFileList, 0, len(dirs))
+	for _, d := range dirs {
+		files := pkgFiles[d]
+		sort.Strings(files)
+		modDir, modPath, importPath := resolveMod(d, modules)
+		out = append(out, PackageFileList{
+			Dir:        d,
+			ImportPath: importPath,
+			ModuleDir:  modDir,
+			ModulePath: modPath,
+			RelFiles:   files,
+		})
+	}
+	return out, nil
+}
+
+// ParseWorkspace discovers and parses every build-matching .go file under dir
+// EXACTLY ONCE in parallel across runtime.NumCPU() workers, computing
+// ImportFlags bitmasks per file and per package in the same pass.
+func ParseWorkspace(dir string, opts Options) ([]*ParsedPackage, error) {
+	discovered, err := DiscoverPackages(dir, opts)
+	if err != nil {
+		return nil, err
+	}
+	return ParseDiscovered(discovered, opts), nil
+}
+
+// ParseDiscovered parses a pre-discovered slice of PackageFileList in parallel
+// across file-level workers (eliminating stragglers on large packages).
+func ParseDiscovered(discovered []PackageFileList, opts Options) []*ParsedPackage {
+	if len(discovered) == 0 {
+		return nil
+	}
+
+	type fileJob struct {
+		pkgIdx  int
+		fileIdx int
+		dir     string
+		relName string
+	}
+	type fileOut struct {
+		astFile  *ast.File
+		fullPath string
+		relPath  string
+		raw      []byte
+		flags    ImportFlags
+		parseErr string
+		skipped  bool
+	}
+
+	pkgs := make([]*ParsedPackage, len(discovered))
+	pkgOuts := make([][]fileOut, len(discovered))
+	var jobs []fileJob
+
+	for i, d := range discovered {
+		if opts.SkipPackage != nil && opts.SkipPackage(d.Dir, d.RelFiles) {
+			continue
+		}
+		pkgs[i] = &ParsedPackage{
+			Dir:        d.Dir,
+			ImportPath: d.ImportPath,
+			ModuleDir:  d.ModuleDir,
+			ModulePath: d.ModulePath,
+			Fset:       token.NewFileSet(),
+		}
+		pkgOuts[i] = make([]fileOut, len(d.RelFiles))
+		for j, rel := range d.RelFiles {
+			jobs = append(jobs, fileJob{
+				pkgIdx:  i,
+				fileIdx: j,
+				dir:     d.Dir,
+				relName: rel,
+			})
+		}
+	}
+
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+		if workers < 1 {
+			workers = 1
+		}
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+
+	baseCtx := makeBuildContext(opts)
+	jobCh := make(chan fileJob, len(jobs))
+	for _, jb := range jobs {
+		jobCh <- jb
+	}
+	close(jobCh)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for jb := range jobCh {
+				fullPath := filepath.Join(jb.dir, jb.relName)
+				src, err := os.ReadFile(fullPath)
+				if err != nil {
+					pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{
+						fullPath: fullPath,
+						relPath:  jb.relName,
+						parseErr: err.Error(),
+						skipped:  true,
+					}
+					continue
+				}
+
+				// Evaluate Go build tags using the already-read bytes (zero extra I/O).
+				bctx := baseCtx
+				bctx.OpenFile = func(_ string) (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(src)), nil
+				}
+				match, err := bctx.MatchFile(jb.dir, jb.relName)
+				if err != nil || !match {
+					pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{skipped: true}
+					continue
+				}
+
+				parsed, parseErr := parser.ParseFile(pkgs[jb.pkgIdx].Fset, fullPath, src, parser.ParseComments)
+				if parseErr != nil {
+					pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{
+						fullPath: fullPath,
+						relPath:  jb.relName,
+						parseErr: parseErr.Error(),
+						skipped:  true,
+					}
+					continue
+				}
+
+				fl := ComputeFlags(parsed, src)
+				pkgOuts[jb.pkgIdx][jb.fileIdx] = fileOut{
+					astFile:  parsed,
+					fullPath: fullPath,
+					relPath:  jb.relName,
+					raw:      src,
+					flags:    fl,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	result := make([]*ParsedPackage, 0, len(pkgs))
+	for i, pkg := range pkgs {
+		if pkg == nil {
+			continue
+		}
+		outs := pkgOuts[i]
+		pkg.Files = make([]*ast.File, 0, len(outs))
+		pkg.FilePaths = make([]string, 0, len(outs))
+		pkg.RelPaths = make([]string, 0, len(outs))
+		pkg.RawSources = make([][]byte, 0, len(outs))
+		pkg.FileFlags = make([]ImportFlags, 0, len(outs))
+
+		for _, fo := range outs {
+			if fo.parseErr != "" {
+				pkg.ParseErrs = append(pkg.ParseErrs, fo.parseErr)
+			}
+			if fo.skipped || fo.astFile == nil {
+				continue
+			}
+			pkg.Files = append(pkg.Files, fo.astFile)
+			pkg.FilePaths = append(pkg.FilePaths, fo.fullPath)
+			pkg.RelPaths = append(pkg.RelPaths, fo.relPath)
+			pkg.RawSources = append(pkg.RawSources, fo.raw)
+			pkg.FileFlags = append(pkg.FileFlags, fo.flags)
+			pkg.ImportSet |= fo.flags
+			if pkg.Name == "" && fo.astFile.Name != nil {
+				pkg.Name = strings.TrimSuffix(fo.astFile.Name.Name, "_test")
+			}
+		}
+		if len(pkg.Files) == 0 {
+			continue
+		}
+		if pkg.ImportPath == "" && pkg.Name != "" {
+			pkg.ImportPath = pkg.Name
+		}
+		result = append(result, pkg)
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Dir < result[j].Dir
+	})
+	return result
+}
+
+func makeBuildContext(opts Options) build.Context {
+	bctx := build.Default
+	bctx.CgoEnabled = true
+	if opts.GOOS != "" {
+		bctx.GOOS = opts.GOOS
+	}
+	if opts.GOARCH != "" {
+		bctx.GOARCH = opts.GOARCH
+	}
+	if len(opts.BuildTags) > 0 {
+		bctx.BuildTags = append([]string(nil), opts.BuildTags...)
+	}
+	return bctx
+}
+
+func shouldSkipDir(name string, extra map[string]bool) bool {
+	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return true
+	}
+	switch name {
+	case "vendor", "node_modules", "testdata", "dist", "build":
+		return true
+	}
+	if extra != nil && extra[name] {
+		return true
+	}
+	return false
+}
+
+func matchesExclude(fullPath, rootDir string, globs []string) bool {
+	rel, err := filepath.Rel(rootDir, fullPath)
+	if err != nil {
+		rel = fullPath
+	}
+	relSlash := filepath.ToSlash(rel)
+	base := filepath.Base(fullPath)
+	for _, g := range globs {
+		if ok, _ := filepath.Match(g, base); ok {
+			return true
+		}
+		if ok, _ := filepath.Match(g, relSlash); ok {
+			return true
+		}
+		if strings.Contains(relSlash, strings.Trim(g, "*")) && strings.Contains(g, "*") {
+			trimmed := strings.Trim(g, "*")
+			if trimmed != "" && strings.Contains(relSlash, trimmed) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseGoModPath(goModPath string) string {
+	f, err := os.Open(goModPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if strings.HasPrefix(line, "module ") {
+			mod := strings.TrimSpace(strings.TrimPrefix(line, "module "))
+			return strings.Trim(mod, `"`)
+		}
+	}
+	return ""
+}
+
+func resolveMod(dir string, modules []moduleInfo) (modDir, modPath, importPath string) {
+	for _, m := range modules {
+		rel, err := filepath.Rel(m.dir, dir)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		modDir = m.dir
+		modPath = m.path
+		if rel == "." || rel == "" {
+			importPath = modPath
+		} else if modPath != "" {
+			importPath = modPath + "/" + filepath.ToSlash(rel)
+		} else {
+			importPath = filepath.ToSlash(rel)
+		}
+		return modDir, modPath, importPath
+	}
+	return "", "", filepath.ToSlash(dir)
+}

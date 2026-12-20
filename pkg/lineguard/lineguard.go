@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package lineguard implements SYUBIL032, a configurable pure-Go file line-count
+// Package lineguard implements SYUBIL029, a configurable pure-Go file line-count
 // enforcer with extension filtering, path exclusions, and per-file overrides.
 package lineguard
 
@@ -20,7 +20,7 @@ import (
 
 const (
 	// RuleMaxFileLines flags source files that exceed their configured line-count budget.
-	RuleMaxFileLines = "SYUBIL032"
+	RuleMaxFileLines = "SYUBIL029"
 
 	// DefaultMaxLines is the default maximum allowed lines per file.
 	DefaultMaxLines = 1000

@@ -1,4 +1,4 @@
-// Package netcheck implements SYUBIL030, a high-signal static HTTP and network
+// Package netcheck implements SYUBIL015, a high-signal static HTTP and network
 // hardening prover detecting:
 //   - default http.Get/Post/Head/PostForm/DefaultClient (zero timeout, infinite hang)
 //   - &http.Server{} missing ReadHeaderTimeout/ReadTimeout and http.ListenAndServe
@@ -24,7 +24,7 @@ import (
 
 const (
 	// RuleNetHardening flags HTTP/network timeout, DoS, and body-leak hazards.
-	RuleNetHardening = "SYUBIL030"
+	RuleNetHardening = "SYUBIL015"
 )
 
 // AllRuleIDs returns all rule IDs implemented by pkg/netcheck in canonical order.

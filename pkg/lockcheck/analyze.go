@@ -160,17 +160,23 @@ func CheckSources(pkgName string, files map[string]string) (*Report, error) {
 }
 
 // CheckDir recursively analyzes all non-test Go packages under dir.
+// Emitted finding and trace file paths are normalized to clean forward-slash
+// paths relative to dir so baselines stay portable across worktrees and CI.
 func CheckDir(dir string) (*Report, error) {
 	start := time.Now()
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("lockcheck: abs %s: %w", dir, err)
+	}
 	pkgDirs := make(map[string][]string)
 
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(absDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
 			base := d.Name()
-			if base == ".git" || base == "vendor" || base == "node_modules" || base == "testdata" || strings.HasPrefix(base, ".") && path != dir {
+			if base == ".git" || base == "vendor" || base == "node_modules" || base == "testdata" || strings.HasPrefix(base, ".") && path != absDir {
 				return filepath.SkipDir
 			}
 			return nil
@@ -203,7 +209,11 @@ func CheckDir(dir string) (*Report, error) {
 			if err != nil {
 				return nil, fmt.Errorf("lockcheck: read %s: %w", fp, err)
 			}
-			f, err := parser.ParseFile(fset, fp, src, 0)
+			relName := fp
+			if rel, relErr := filepath.Rel(absDir, fp); relErr == nil && !strings.HasPrefix(rel, "..") {
+				relName = filepath.ToSlash(rel)
+			}
+			f, err := parser.ParseFile(fset, relName, src, 0)
 			if err != nil {
 				continue // skip unparseable/build-constrained scratch files
 			}

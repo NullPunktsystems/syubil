@@ -435,7 +435,7 @@ func Impossible(x int) int {
 		t.Errorf("archcheck missed local replace directive: err=%v findings=%+v", err, f)
 	}
 
-	// 3. sqlcheck (SYUBIL029): parameterized + defer Close + rows.Err() -> 0 FP; concat + unclosed -> detected!
+	// 3. sqlcheck (SYUBIL027): parameterized + defer Close + rows.Err() -> 0 FP; concat + unclosed -> detected!
 	cleanSQL := map[string]string{"db.go": `package db
 import "database/sql"
 func Load(conn *sql.DB, id int) error {
@@ -475,7 +475,7 @@ func LoadBad(conn *sql.DB, email string) error {
 		t.Errorf("sqlcheck missed seeded SQL bugs: err=%v count=%d findings=%+v", err, len(f), f)
 	}
 
-	// 4. netcheck (SYUBIL030): client with timeout + LimitReader + Close -> 0 FP; http.Get + ReadAll -> detected!
+	// 4. netcheck (SYUBIL015): client with timeout + LimitReader + Close -> 0 FP; http.Get + ReadAll -> detected!
 	cleanNet := map[string]string{"net.go": `package netp
 import (
 	"io"
@@ -512,7 +512,7 @@ func FetchBad(url string) ([]byte, error) {
 		t.Errorf("netcheck missed seeded HTTP bugs: err=%v count=%d findings=%+v", err, len(f), f)
 	}
 
-	// 5. depcheck (SYUBIL031): clean mod -> 0 FP; local replace + io/ioutil -> detected!
+	// 5. depcheck (SYUBIL028): clean mod -> 0 FP; local replace + io/ioutil -> detected!
 	if f, err := depcheck.CheckSources(cleanDead, cleanMod, "", depcheck.DefaultOptions()); err != nil || len(f) != 0 {
 		t.Errorf("depcheck FP on clean module: err=%v findings=%+v", err, f)
 	}
@@ -523,7 +523,7 @@ func FetchBad(url string) ([]byte, error) {
 
 	// 6. baseline: build, marshal, parse, filter, ratchet round-trip + malformed JSON zero panics.
 	f1 := report.Finding{RuleID: "SYUBIL003", File: "a.go", Line: 10, Message: "nan clamp"}
-	f2 := report.Finding{RuleID: "SYUBIL029", File: "b.go", Line: 20, Message: "sql concat"}
+	f2 := report.Finding{RuleID: "SYUBIL027", File: "b.go", Line: 20, Message: "sql concat"}
 	base := baseline.Build(".", []report.Finding{f1})
 	raw, err := baseline.Marshal(base)
 	if err != nil {
@@ -534,7 +534,7 @@ func FetchBad(url string) ([]byte, error) {
 		t.Fatalf("baseline.Parse: %v", err)
 	}
 	fr := baseline.Filter(".", []report.Finding{f1, f2}, parsed)
-	if len(fr.NewFindings) != 1 || fr.NewFindings[0].RuleID != "SYUBIL029" || len(fr.Suppressed) != 1 {
+	if len(fr.NewFindings) != 1 || fr.NewFindings[0].RuleID != "SYUBIL027" || len(fr.Suppressed) != 1 {
 		t.Fatalf("baseline.Filter unexpected result: new=%d suppressed=%d", len(fr.NewFindings), len(fr.Suppressed))
 	}
 	// Malformed inputs: 0 panics.

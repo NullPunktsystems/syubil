@@ -7,6 +7,7 @@ package lockcheck
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -93,6 +94,38 @@ type Report struct {
 // Proved returns true iff zero deadlock or lock-leak findings were detected.
 func (r *Report) Proved() bool {
 	return len(r.Findings) == 0
+}
+
+// RelativizePaths rewrites every Finding.File and TraceStep.File in r to a
+// clean forward-slash path relative to baseDir when possible, keeping
+// baselines and reports portable across git worktrees and CI runners.
+func (r *Report) RelativizePaths(baseDir string) {
+	if r == nil || len(r.Findings) == 0 || baseDir == "" {
+		return
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		absBase = filepath.Clean(baseDir)
+	}
+	for i := range r.Findings {
+		r.Findings[i].File = relativizePath(absBase, r.Findings[i].File)
+		for j := range r.Findings[i].Trace {
+			r.Findings[i].Trace[j].File = relativizePath(absBase, r.Findings[i].Trace[j].File)
+		}
+	}
+}
+
+func relativizePath(absBase, p string) string {
+	if p == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(p)
+	if filepath.IsAbs(cleaned) {
+		if rel, err := filepath.Rel(absBase, cleaned); err == nil && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(cleaned)
 }
 
 // ToReportFindings converts lockcheck findings into canonical report.Finding

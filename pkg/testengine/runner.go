@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/NullPunktsystems/syubil/pkg/bullshit"
+	"github.com/NullPunktsystems/syubil/pkg/safety"
 	"github.com/NullPunktsystems/syubil/pkg/cache"
 	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/lockcheck"
@@ -57,7 +57,7 @@ type RunOptions struct {
 	IncludeTestsStatic  bool
 	ExcludeGlobs        []string
 	ExtraStaticCheckers []StaticChecker
-	BullshitOpts        bullshit.Options
+	SafetyOpts          safety.Options
 	GoBinary            string
 	ToolVersion         string
 	EventSink           func(TestEvent)
@@ -158,7 +158,7 @@ func (r *RunResult) Success() bool {
 }
 
 // Run executes the unified two-stage Syubil test orchestrator:
-// Stage 1: millisecond static provers (prover+SMT, lockcheck, infer, bullshit,
+// Stage 1: millisecond static provers (prover+SMT, lockcheck, infer, safety,
 // plus any ExtraStaticCheckers like security/concurrency) with fail-fast.
 // Stage 2: smart parallel `go test -json` with cache filtering, optional
 // contract-guided property tests, Repeat-N flake detection, and timing leaderboard.
@@ -346,6 +346,7 @@ func checkStaticPackage(pkg *workspace.Package, opts RunOptions) []report.Findin
 	// 2. Static mutex deadlock & lock-leak prover.
 	if len(pkg.Syntax) > 0 {
 		if lcRep := lockcheck.CheckFiles(pkg.Fset, pkg.ImportPath, pkg.Syntax, nil); lcRep != nil {
+			lcRep.RelativizePaths(opts.WorkDir)
 			findings = append(findings, lcRep.ToReportFindings()...)
 		}
 	}
@@ -371,14 +372,14 @@ func checkStaticPackage(pkg *workspace.Package, opts RunOptions) []report.Findin
 		}
 	}
 
-	// 4. Static leak/aliasing/flaky/overflow/panic/no_alloc provers (SYUBIL006..SYUBIL011).
+	// 4. Static leak/aliasing/flaky/overflow/panic provers (SYUBIL006..SYUBIL010).
 	allAST := make([]*ast.File, 0, len(pkg.Syntax)+len(pkg.TestSyntax))
 	allAST = append(allAST, pkg.Syntax...)
 	if opts.IncludeTestsStatic {
 		allAST = append(allAST, pkg.TestSyntax...)
 	}
 	if len(allAST) > 0 {
-		findings = append(findings, bullshit.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, opts.BullshitOpts)...)
+		findings = append(findings, safety.CheckFiles(pkg.Fset, pkg.ImportPath, allAST, opts.SafetyOpts)...)
 	}
 
 	// 5. Pluggable static checkers (e.g. pkg/security, pkg/concurrency).

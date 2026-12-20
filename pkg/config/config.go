@@ -21,41 +21,42 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/secretscan"
 )
 
-// AllRuleIDs lists all built-in Syubil rule identifiers in canonical order.
+// AllRuleIDs lists all 34 orthogonal built-in Syubil rule identifiers in canonical order.
 var AllRuleIDs = []string{
-	"SYUBIL001", // Division by zero
-	"SYUBIL002", // Math domain violation (Sqrt, Acos, Asin, Log)
-	"SYUBIL003", // NaN-bypass clamp
-	"SYUBIL004", // Slice out-of-bounds
-	"SYUBIL005", // Nil pointer dereference
-	"SYUBIL006", // Resource / goroutine leak
-	"SYUBIL007", // Unsafe slice / backing-array aliasing
-	"SYUBIL008", // Flaky wall-clock test assertion / sleep
-	"SYUBIL009", // Integer overflow / unbounded allocation / zip-bomb
-	"SYUBIL010", // Panic-prone unchecked assertion / nil-map write / ignored close
-	"SYUBIL011", // Static //syubil:no_alloc violation
-	"SYUBIL012", // Path traversal & Lstat->Open TOCTOU
-	"SYUBIL013", // Command / SQL / HTML injection
-	"SYUBIL014", // Weak crypto & timing leaks
-	"SYUBIL015", // Network / HTTP DoS traps (missing timeouts)
-	"SYUBIL016", // Hardcoded secrets / private keys / high-entropy keys
-	"SYUBIL017", // Static data-race detector (unsynchronized shared state)
-	"SYUBIL018", // WaitGroup & channel misuse (wg.Add in goroutine, deadlock, double close)
-	"SYUBIL019", // Copy-of-lock by value & defer Unlock in loop
-	"SYUBIL020", // Resource / timer leaks (time.After in loop, unclosed handles)
-	"SYUBIL021", // Accidental O(N^2) & hot-loop traps (string concat, regexp/format/scan in loop)
-	"SYUBIL022", // Go production hygiene (%w error wrapping, dropped context, defer in loop)
-	"SYUBIL023", // SMT-powered deadcode, unreachable branch & tautological guard prover
-	"SYUBIL024", // Declarative architecture DAG & layer-boundary enforcer
-	"SYUBIL025", // Static shared-memory data-race & goroutine-capture prover
-	"SYUBIL026", // Hot-loop heap-escape & //syubil:zero_alloc prover
-	"SYUBIL027", // Crypto & secret hygiene (weak algos, math/rand, non-constant-time compare, TLS, GCM nonce)
-	"SYUBIL028", // Go public API breaking-change diff (syubil compat)
-	"SYUBIL029", // SQL injection & DB resource safety (rows.Close, rows.Err, tx.Rollback)
-	"SYUBIL030", // HTTP/network hardening (timeouts, bounded body reads, resp.Body.Close)
-	"SYUBIL031", // Supply-chain & module hygiene (local replace, CGO/unsafe/linkname, deprecated imports, go.sum)
-	"SYUBIL032", // File line-count limit enforcer (lineguard)
-	"SYUBIL033", // Polyglot non-AST secret & credential scanner (secretscan)
+	"SYUBIL001", // Division by zero (prover)
+	"SYUBIL002", // Math domain violation: Sqrt, Acos, Asin, Log (prover)
+	"SYUBIL003", // NaN-bypass clamp (prover)
+	"SYUBIL004", // Slice out-of-bounds (prover)
+	"SYUBIL005", // Nil pointer dereference (prover)
+	"SYUBIL006", // Resource / context / ticker / goroutine leak (safety)
+	"SYUBIL007", // Unsafe slice / backing-array aliasing (safety)
+	"SYUBIL008", // Flaky wall-clock test assertion / sleep (safety)
+	"SYUBIL009", // Integer overflow / unbounded allocation / zip-bomb (safety)
+	"SYUBIL010", // Unchecked type assertion & ignored writable Close() (safety)
+	"SYUBIL011", // Hot-loop heap escapes & //syubil:no_alloc/zero_alloc (alloccheck)
+	"SYUBIL012", // Path traversal & Lstat->Open symlink TOCTOU (security)
+	"SYUBIL013", // Command & HTML/template injection (security)
+	"SYUBIL014", // Weak crypto, math/rand secrets, timing leaks, TLS, GCM nonce (cryptocheck)
+	"SYUBIL015", // HTTP client/server timeouts, unbounded body reads, resp.Body.Close, SSRF (netcheck)
+	"SYUBIL016", // Polyglot AST + text/config secret & credential scanner (secretscan)
+	"SYUBIL017", // Static AB-BA mutex deadlock cycle (lockcheck)
+	"SYUBIL018", // Recursive self-deadlock on non-reentrant mutex (lockcheck)
+	"SYUBIL019", // Holding lock across blocking I/O or channel ops (concurrency)
+	"SYUBIL020", // Loop time.After leak, unbuffered signal chan, value-copied sync primitives (concurrency)
+	"SYUBIL021", // Accidental O(N^2) & hot-loop traps (complexity)
+	"SYUBIL022", // Go production hygiene: %w wrapping, dropped context, defer in loop (hygiene)
+	"SYUBIL023", // SMT deadcode, unreachable branch & tautological guard prover (deadcode)
+	"SYUBIL024", // Declarative architecture DAG & layer-boundary enforcer (archcheck)
+	"SYUBIL025", // Static shared-memory data-race & goroutine-capture prover (racecheck)
+	"SYUBIL026", // Go public API breaking-change diff: syubil compat (apiwatch)
+	"SYUBIL027", // SQL injection & DB resource safety: rows.Close, rows.Err, tx.Rollback (sqlcheck)
+	"SYUBIL028", // Supply-chain & module hygiene: local replace, CGO/unsafe, deprecated, go.sum (depcheck)
+	"SYUBIL029", // File line-count limit enforcer (lineguard)
+	"SYUBIL030", // CGO / FFI pointer-pinning & C-heap leak prover (cgocheck)
+	"SYUBIL031", // Swallowed error & silent failure prover (errcheck)
+	"SYUBIL032", // Project-wide hard-rules policy engine: syubil.rules.json (policy)
+	"SYUBIL033", // Nil-interface trap, nil-map write, nil context & nil panic prover (nilflow)
+	"SYUBIL034", // Shadowed err, unkeyed external literals & range-mutation prover (structcheck)
 }
 
 // TestConfig configures `syubil test` execution behavior.
@@ -149,9 +150,10 @@ func ForProfile(profile string) (*Config, error) {
 			sev := "warning"
 			switch id {
 			case "SYUBIL001", "SYUBIL002", "SYUBIL003", "SYUBIL004", "SYUBIL005",
-				"SYUBIL007", "SYUBIL009", "SYUBIL011",
+				"SYUBIL007", "SYUBIL009",
 				"SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL016",
-				"SYUBIL018", "SYUBIL019", "SYUBIL033":
+				"SYUBIL018", "SYUBIL019", "SYUBIL027",
+				"SYUBIL030", "SYUBIL032", "SYUBIL033":
 				sev = "error"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -177,7 +179,7 @@ func ForProfile(profile string) (*Config, error) {
 		cfg.TimeoutMS = 60000
 		for _, id := range AllRuleIDs {
 			sev := "error"
-			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" || id == "SYUBIL021" || id == "SYUBIL022" || id == "SYUBIL023" || id == "SYUBIL026" || id == "SYUBIL028" {
+			if id == "SYUBIL008" || id == "SYUBIL010" || id == "SYUBIL011" || id == "SYUBIL015" || id == "SYUBIL017" || id == "SYUBIL020" || id == "SYUBIL021" || id == "SYUBIL022" || id == "SYUBIL023" || id == "SYUBIL026" || id == "SYUBIL031" || id == "SYUBIL034" {
 				sev = "warning"
 			}
 			cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: sev}
@@ -190,7 +192,7 @@ func ForProfile(profile string) (*Config, error) {
 			switch id {
 			case "SYUBIL009", "SYUBIL012", "SYUBIL013", "SYUBIL014", "SYUBIL015", "SYUBIL016",
 				"SYUBIL017", "SYUBIL018", "SYUBIL019", "SYUBIL020",
-				"SYUBIL027", "SYUBIL029", "SYUBIL030", "SYUBIL031", "SYUBIL033":
+				"SYUBIL027", "SYUBIL028", "SYUBIL030", "SYUBIL032", "SYUBIL033":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(true), Severity: "error"}
 			case "SYUBIL008":
 				cfg.Rules[id] = RuleConfig{Enabled: boolPtr(false), Severity: "off"}

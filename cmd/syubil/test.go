@@ -137,7 +137,7 @@ func runTest(args []string) int {
 	opts.ConfigHash = cfg.ConfigHash()
 	opts.IncludeTestsStatic = cfg.IncludeTests
 	opts.ExcludeGlobs = cfg.Exclude
-	opts.BullshitOpts = bullshitOptionsFromConfig(cfg)
+	opts.SafetyOpts = safetyOptionsFromConfig(cfg)
 	opts.ToolVersion = version
 	opts.ExtraStaticCheckers = []testengine.StaticChecker{
 		{

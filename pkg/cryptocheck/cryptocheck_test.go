@@ -77,18 +77,6 @@ func checkMAC(expectedMAC, got []byte) bool {
 			wantKind: "non_constant_time_compare",
 		},
 		{
-			name: "hardcoded_pem_and_aws_and_gh_and_jwt_and_bearer",
-			src: `package p
-const (
-	pemKey = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
-	awsID  = "AKIAIOSFODNN7EXAMPLE"
-	ghTok  = "ghp_1234567890abcdefghijklmnop"
-	jwtTok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
-	auth   = "Bearer 0123456789abcdef0123456789abcdef"
-)`,
-			wantKind: "hardcoded_secret",
-		},
-		{
 			name: "tls_insecure_skip_verify",
 			src: `package p
 import "crypto/tls"

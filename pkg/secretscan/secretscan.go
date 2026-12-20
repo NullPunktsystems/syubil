@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package secretscan implements SYUBIL033, a pure-Go polyglot non-AST secret
+// Package secretscan implements SYUBIL016, a pure-Go polyglot non-AST secret
 // scanner for source, config, JSON, YAML, TOML, shell, and Go files.
 package secretscan
 
@@ -21,7 +21,7 @@ import (
 
 const (
 	// RuleSecretLeak flags hardcoded credentials, tokens, and private keys.
-	RuleSecretLeak = "SYUBIL033"
+	RuleSecretLeak = "SYUBIL016"
 
 	// DefaultMaxFileSizeBytes is the default maximum file size scanned (1 MiB).
 	DefaultMaxFileSizeBytes int64 = 1 << 20

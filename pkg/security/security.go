@@ -1,7 +1,11 @@
 // Package security implements high-signal, low-false-positive static security
-// provers (SYUBIL012-SYUBIL016) grounded on Go AST, import resolution, and
-// intraprocedural dataflow: path traversal & symlink TOCTOU, command/SQL/HTML
-// injection, weak crypto & timing leaks, HTTP DoS traps, and hardcoded secrets.
+// provers (SYUBIL012-SYUBIL013) grounded on Go AST, import resolution, and
+// inter-procedural taint analysis: path traversal & symlink TOCTOU, and
+// command & HTML/template injection.
+//
+// Weak crypto/TLS is owned by pkg/cryptocheck (SYUBIL014), HTTP/network DoS
+// by pkg/netcheck (SYUBIL015), secrets by pkg/secretscan (SYUBIL016), and
+// SQL injection by pkg/sqlcheck (SYUBIL027).
 package security
 
 import (
@@ -22,11 +26,8 @@ import (
 )
 
 const (
-	RulePathTraversal   = "SYUBIL012"
-	RuleInjection       = "SYUBIL013"
-	RuleWeakCrypto      = "SYUBIL014"
-	RuleHTTPDoS         = "SYUBIL015"
-	RuleHardcodedSecret = "SYUBIL016"
+	RulePathTraversal = "SYUBIL012"
+	RuleInjection     = "SYUBIL013"
 )
 
 // AllRuleIDs returns all rule IDs implemented by pkg/security in canonical order.
@@ -34,13 +35,10 @@ func AllRuleIDs() []string {
 	return []string{
 		RulePathTraversal,
 		RuleInjection,
-		RuleWeakCrypto,
-		RuleHTTPDoS,
-		RuleHardcodedSecret,
 	}
 }
 
-// Options configures which SYUBIL012..SYUBIL016 rules run.
+// Options configures which SYUBIL012..SYUBIL013 rules run.
 type Options struct {
 	// Enabled maps rule ID -> enabled. If nil, all rules are enabled.
 	// If non-nil, rules absent from the map default to true unless explicitly false.
@@ -152,18 +150,6 @@ func CheckFiles(fset *token.FileSet, pkgName string, files []*ast.File, opts Opt
 		}
 		imports := buildImportMap(f)
 
-		if opts.RuleEnabled(RuleHardcodedSecret) {
-			out = append(out, checkHardcodedSecrets(fset, pkgName, f)...)
-		}
-
-		// File-level declarations (package-level var/const) for HTTP DoS & TLS config.
-		if opts.RuleEnabled(RuleHTTPDoS) {
-			out = append(out, checkFileLevelHTTPDoS(fset, pkgName, f, imports)...)
-		}
-		if opts.RuleEnabled(RuleWeakCrypto) {
-			out = append(out, checkFileLevelWeakCrypto(fset, pkgName, f, imports)...)
-		}
-
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
@@ -176,16 +162,10 @@ func CheckFiles(fset *token.FileSet, pkgName string, files []*ast.File, opts Opt
 			if opts.RuleEnabled(RuleInjection) {
 				out = append(out, checkInjections(fset, pkgName, fnName, fd, imports)...)
 			}
-			if opts.RuleEnabled(RuleWeakCrypto) {
-				out = append(out, checkWeakCryptoAndTiming(fset, pkgName, fnName, fd, imports)...)
-			}
-			if opts.RuleEnabled(RuleHTTPDoS) {
-				out = append(out, checkHTTPDoS(fset, pkgName, fnName, fd, imports)...)
-			}
 		}
 	}
 	// Inter-procedural callgraph taint analysis for SYUBIL012 (path traversal)
-	// and SYUBIL013 (command, SQL, and HTML injection).
+	// and SYUBIL013 (command and HTML injection; SQL is owned by pkg/sqlcheck).
 	if opts.RuleEnabled(RulePathTraversal) || opts.RuleEnabled(RuleInjection) {
 		seen := make(map[string]bool, len(out))
 		for _, f := range out {
@@ -193,10 +173,10 @@ func CheckFiles(fset *token.FileSet, pkgName string, files []*ast.File, opts Opt
 		}
 		taintRes := taint.AnalyzeFiles(fset, pkgName, files)
 		for _, flow := range taintRes.Flows {
-			if !opts.RuleEnabled(flow.RuleID) {
+			f := flow.ToFinding()
+			if f.Kind == "sql_injection" || !opts.RuleEnabled(f.RuleID) {
 				continue
 			}
-			f := flow.ToFinding()
 			k := fmt.Sprintf("%s:%d:%s:%s", f.File, f.Line, f.RuleID, f.Kind)
 			if seen[k] {
 				continue

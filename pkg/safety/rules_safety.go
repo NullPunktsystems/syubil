@@ -1,4 +1,4 @@
-package bullshit
+package safety
 
 import (
 	"fmt"

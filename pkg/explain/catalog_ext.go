@@ -7,57 +7,56 @@ func init() {
 func registerExtCatalog() {
 	register(RuleDoc{
 		ID:              "SYUBIL014",
-		Title:           "Weak Cryptography or Timing-Attack Comparison",
+		Title:           "Weak Cryptography, Timing Leak, TLS, or Constant Nonce",
 		Category:        "security",
 		DefaultSeverity: "error",
 		CWE:             "CWE-327",
-		Summary:         "Use of broken primitives (MD5, SHA-1, DES, RC4, math/rand for secrets, InsecureSkipVerify) or non-constant-time secret comparison.",
-		RootCause:       "MD5/SHA-1 are collision-broken, `math/rand` is predictable, disabling TLS verification enables MITM, and `==` / `bytes.Equal` on MACs/tokens leaks bytes via timing.",
-		ProofTrace:      "Security AST analyzer matched weak crypto imports/calls, `tls.Config{InsecureSkipVerify: true}`, or secret-named variables compared without `crypto/subtle.ConstantTimeCompare`.",
+		Summary:         "Detects weak algorithms (MD5/SHA-1/RC4/DES), math/rand for secrets, non-constant-time secret comparisons, insecure TLS (<1.2 or InsecureSkipVerify), and constant/zero GCM nonces.",
+		RootCause:       "MD5/SHA-1 are collision-broken, math/rand is predictable, reusing a GCM nonce breaks AEAD confidentiality/authenticity, and == / bytes.Equal on secrets leaks timing side-channels.",
+		ProofTrace:      "Crypto hygiene prover (`pkg/cryptocheck`) scanned imports, AEAD Seal nonce expressions, TLS config literals, math/rand usage, and secret-named equality comparisons.",
 		BadExample: `func VerifyToken(got, want []byte) bool {
 	return bytes.Equal(got, want)
 }`,
 		GoodExample: `func VerifyToken(got, want []byte) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }`,
-		MinimalFix: "Use SHA-256/SHA-3, `crypto/rand`, verified TLS, and `subtle.ConstantTimeCompare(a, b) == 1` for secret comparisons.",
+		MinimalFix: "Use SHA-256+, crypto/rand for tokens and nonces, MinVersion: tls.VersionTLS12, and subtle.ConstantTimeCompare(a, b) == 1.",
 	})
 
 	register(RuleDoc{
 		ID:              "SYUBIL015",
-		Title:           "Network or HTTP DoS Trap (Missing Timeouts)",
+		Title:           "HTTP or Network Hardening Violation",
 		Category:        "security",
 		DefaultSeverity: "warning",
 		CWE:             "CWE-400",
-		Summary:         "`http.Server` or `http.Client` constructed without timeouts, or `http.ListenAndServe` used directly in production code.",
-		RootCause:       "Go's default HTTP client and `http.ListenAndServe` have zero timeouts, allowing slowloris clients or stalled upstreams to exhaust goroutines and file descriptors.",
-		ProofTrace:      "Security analyzer inspected `&http.Server{}` / `&http.Client{}` composite literals and `http.ListenAndServe` calls and found missing `ReadHeaderTimeout` / `Timeout` fields.",
-		BadExample: `func Serve(h http.Handler) error {
-	return http.ListenAndServe(":8080", h)
-}`,
-		GoodExample: `func Serve(h http.Handler) error {
-	srv := &http.Server{
-		Addr:              ":8080",
-		Handler:           h,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-	}
-	return srv.ListenAndServe()
-}`,
-		MinimalFix: "Always configure explicit `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, and `http.Client{Timeout: ...}`.",
+		Summary:         "Flags timeout-less `http.Get`/`http.Post`/`http.DefaultClient`, `&http.Server{}` without `ReadHeaderTimeout`/`ReadTimeout`, unbounded `io.ReadAll(req.Body)`/`resp.Body`, and missing `resp.Body.Close()`.",
+		RootCause:       "Default HTTP calls can hang forever, unbounded body reads enable OOM DoS attacks, and unclosed response bodies leak keep-alive sockets.",
+		ProofTrace:      "Network prover (`pkg/netcheck`) detected default HTTP client calls, server literals missing timeout fields, unbounded `io.ReadAll` on HTTP bodies, and unclosed `resp.Body`.",
+		BadExample: `resp, err := http.Get(url)
+if err != nil {
+	return nil, err
+}
+return io.ReadAll(resp.Body)`,
+		GoodExample: `client := &http.Client{Timeout: 10 * time.Second}
+resp, err := client.Get(url)
+if err != nil {
+	return nil, err
+}
+defer resp.Body.Close()
+return io.ReadAll(io.LimitReader(resp.Body, 4<<20))`,
+		MinimalFix: "Configure `&http.Client{Timeout: ...}` and `&http.Server{ReadHeaderTimeout: ...}`, bound body reads with `io.LimitReader`/`http.MaxBytesReader`, and `defer resp.Body.Close()`.",
 	})
 
 	register(RuleDoc{
 		ID:              "SYUBIL016",
-		Title:           "Hardcoded Secret, Private Key, or High-Entropy Credential",
+		Title:           "Polyglot Secret or Credential Leak",
 		Category:        "security",
 		DefaultSeverity: "error",
 		CWE:             "CWE-798",
-		Summary:         "Source code embeds an API key, PEM private key block, or high-entropy credential literal.",
-		RootCause:       "Credentials committed to source control persist in git history and leak to anyone with repository or binary access.",
-		ProofTrace:      "Secret scanner matched known provider key prefixes, PEM private key headers, or Shannon-entropy thresholds on secret-named assignments.",
-		BadExample: `const apiKey = "sk-live-9f8e7d6c5b4a3210fedcba9876543210"`,
+		Summary:         "Flags committed credentials and secrets across Go source, config, JSON, YAML, TOML, and shell files (PEM private keys, AWS keys, GitHub tokens, Bearer/JWT tokens, 64B hex keys, and custom `[[secrets.rule]]` regexes).",
+		RootCause:       "Credentials committed to source control persist in git history and grant unauthorized access to infrastructure, APIs, or signing keys.",
+		ProofTrace:      "Polyglot secret scanner (`pkg/secretscan`) scanned non-binary repository files up to `max_file_size_bytes` against high-confidence secret patterns and configured custom regexes while honoring `allowlist_paths`.",
+		BadExample: `const apiKey = "ghp_exampleTokenValueCommittedInRepo"`,
 		GoodExample: `func loadAPIKey() (string, error) {
 	k := os.Getenv("SERVICE_API_KEY")
 	if k == "" {
@@ -65,7 +64,7 @@ func registerExtCatalog() {
 	}
 	return k, nil
 }`,
-		MinimalFix: "Load secrets from environment variables or a secret manager and rotate any exposed credential immediately.",
+		MinimalFix: "Revoke and rotate the exposed credential immediately, remove it from tracked files, and load secrets from environment variables or a secret manager.",
 	})
 
 	register(RuleDoc{
@@ -316,59 +315,6 @@ wg.Wait()`,
 
 	register(RuleDoc{
 		ID:              "SYUBIL026",
-		Title:           "Hot-Loop Heap Escape or Allocation-Budget Violation",
-		Category:        "performance",
-		DefaultSeverity: "warning",
-		CWE:             "CWE-400",
-		Summary:         "Avoidable heap allocation inside a loop (`fmt.Sprintf`, `string([]byte)`, un-preallocated slice growth, interface boxing) or `//syubil:zero_alloc` violation.",
-		RootCause:       "Per-iteration heap allocations inside tight loops multiply GC pause pressure and break 60-240Hz real-time frame budgets.",
-		ProofTrace:      "Allocation prover (`pkg/alloccheck`) detected heap-escaping conversions, un-preallocated `append`, or boxing inside loop bodies or `//syubil:zero_alloc` functions.",
-		BadExample: `//syubil:zero_alloc
-func SumStrings(parts [][]byte) int {
-	n := 0
-	for _, p := range parts {
-		if string(p) == "ok" {
-			n++
-		}
-	}
-	return n
-}`,
-		GoodExample: `//syubil:zero_alloc
-func SumStrings(parts [][]byte) int {
-	okBytes := []byte("ok")
-	n := 0
-	for _, p := range parts {
-		if bytes.Equal(p, okBytes) {
-			n++
-		}
-	}
-	return n
-}`,
-		MinimalFix:   "Pre-allocate slices with `make([]T, 0, n)`, use `bytes.Equal` / `strconv.Append*`, and avoid interface boxing in hot loops.",
-		ContractHint: "//syubil:zero_alloc",
-	})
-
-	register(RuleDoc{
-		ID:              "SYUBIL027",
-		Title:           "Cryptography and Secret-Hygiene Violation",
-		Category:        "security",
-		DefaultSeverity: "error",
-		CWE:             "CWE-327",
-		Summary:         "Detects weak algorithms (MD5/SHA-1/RC4/DES), math/rand for secrets, non-constant-time secret comparisons, hardcoded PEM/API/JWT credentials, insecure TLS (<1.2 or InsecureSkipVerify), and constant GCM nonces.",
-		RootCause:       "Reusing a GCM nonce breaks confidentiality and authenticity completely; math/rand is trivially predictable; non-constant-time comparison leaks MAC/token bytes via timing.",
-		ProofTrace:      "Crypto hygiene prover (`pkg/cryptocheck`) scanned imports, AEAD `Seal` nonce expressions, TLS config literals, secret-named comparisons, and high-confidence credential patterns.",
-		BadExample: `nonce := make([]byte, aead.NonceSize()) // constant zero nonce!
-ciphertext := aead.Seal(nil, nonce, plaintext, nil)`,
-		GoodExample: `nonce := make([]byte, aead.NonceSize())
-if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-	return nil, err
-}
-ciphertext := aead.Seal(nil, nonce, plaintext, nil)`,
-		MinimalFix: "Generate fresh nonces with `crypto/rand`, enforce `MinVersion: tls.VersionTLS12`, use `subtle.ConstantTimeCompare`, and load secrets from the environment.",
-	})
-
-	register(RuleDoc{
-		ID:              "SYUBIL028",
 		Title:           "Go Public API Breaking Change",
 		Category:        "architecture",
 		DefaultSeverity: "error",
@@ -385,7 +331,7 @@ func ParseBytes(src []byte, strict bool) (*AST, error) { ... }`,
 	})
 
 	register(RuleDoc{
-		ID:              "SYUBIL029",
+		ID:              "SYUBIL027",
 		Title:           "SQL Injection or Database Resource Leak",
 		Category:        "security",
 		DefaultSeverity: "error",
@@ -413,31 +359,7 @@ return rows.Err()`,
 	})
 
 	register(RuleDoc{
-		ID:              "SYUBIL030",
-		Title:           "HTTP or Network Hardening Violation",
-		Category:        "security",
-		DefaultSeverity: "warning",
-		CWE:             "CWE-400",
-		Summary:         "Flags timeout-less `http.Get`/`http.Post`/`http.DefaultClient`, `&http.Server{}` without `ReadHeaderTimeout`/`ReadTimeout`, unbounded `io.ReadAll(req.Body)`/`resp.Body`, and missing `resp.Body.Close()`.",
-		RootCause:       "Default HTTP calls can hang forever, unbounded body reads enable OOM DoS attacks, and unclosed response bodies leak keep-alive sockets.",
-		ProofTrace:      "Network prover (`pkg/netcheck`) detected default HTTP client calls, server literals missing timeout fields, `io.ReadAll` on HTTP bodies without `http.MaxBytesReader`/`io.LimitReader`, and unclosed `resp.Body`.",
-		BadExample: `resp, err := http.Get(url)
-if err != nil {
-	return nil, err
-}
-return io.ReadAll(resp.Body)`,
-		GoodExample: `client := &http.Client{Timeout: 10 * time.Second}
-resp, err := client.Get(url)
-if err != nil {
-	return nil, err
-}
-defer resp.Body.Close()
-return io.ReadAll(io.LimitReader(resp.Body, 4<<20))`,
-		MinimalFix: "Use an `&http.Client{Timeout: ...}` and `&http.Server{ReadHeaderTimeout: ...}`, bound body reads with `io.LimitReader`/`http.MaxBytesReader`, and `defer resp.Body.Close()`.",
-	})
-
-	register(RuleDoc{
-		ID:              "SYUBIL031",
+		ID:              "SYUBIL028",
 		Title:           "Supply-Chain and Go Module Hygiene Violation",
 		Category:        "security",
 		DefaultSeverity: "error",
@@ -453,7 +375,7 @@ require github.com/acme/core v1.4.2`,
 	})
 
 	register(RuleDoc{
-		ID:              "SYUBIL032",
+		ID:              "SYUBIL029",
 		Title:           "File Line-Count Limit Exceeded",
 		Category:        "hygiene",
 		DefaultSeverity: "error",
@@ -468,19 +390,107 @@ require github.com/acme/core v1.4.2`,
 	})
 
 	register(RuleDoc{
-		ID:              "SYUBIL033",
-		Title:           "Polyglot Secret or Credential Leak",
-		Category:        "security",
+		ID:              "SYUBIL030",
+		Title:           "CGO / FFI Pointer-Pinning Violation or C-Heap Leak",
+		Category:        "ffi",
 		DefaultSeverity: "error",
-		CWE:             "CWE-798",
-		Summary:         "Flags committed credentials and secrets across polyglot text, config, JSON, YAML, TOML, shell, and Go files (PEM private keys, AWS access keys, GitHub tokens, Bearer/JWT tokens, 64-byte hex private keys, and custom regex rules).",
-		RootCause:       "Hardcoded credentials in configuration files, scripts, or source code persist in git history and grant unauthorized access to infrastructure, APIs, or signing keys.",
-		ProofTrace:      "Polyglot secret scanner (`pkg/secretscan`) scanned non-binary repository files up to `max_file_size_bytes` against high-confidence built-in secret patterns and configured `[[secrets.rule]]` regexes while honoring `allowlist_paths`.",
-		BadExample: `# config.toml
-api_token = "ghp_exampleTokenValueCommittedInRepo"`,
-		GoodExample: `# config.toml
-# Read secrets from environment variables or a secret manager at runtime.
-api_token_env = "SERVICE_API_TOKEN"`,
-		MinimalFix: "Revoke and rotate the exposed credential immediately, remove it from tracked files, and load secrets from environment variables or a secret manager.",
+		CWE:             "CWE-825",
+		Summary:         "Flags Go-pointer-to-unpinned-Go-pointer values passed to C.* calls, C.CString/C.CBytes/C.malloc allocations without matching C.free, runtime.Pinner.Pin without defer pinner.Unpin(), and unsafe.Pointer(uintptr(...)) conversions.",
+		RootCause:       "Passing a Go pointer containing an unpinned Go pointer across the CGO boundary triggers a fatal runtime panic (cgo argument has Go pointer to unpinned Go pointer), while unmatched C allocations leak unmanaged C heap memory and raw uintptr-to-unsafe.Pointer conversions violate Go GC pointer rules.",
+		ProofTrace:      "CGO/FFI prover (`pkg/cgocheck`) tracked pointer provenance across `unsafe.StringData`/`unsafe.SliceData`, `C.*` call arguments, `runtime.Pinner` lifecycles, and `C.CString`/`C.CBytes`/`C.malloc` allocations versus `C.free` calls within each function.",
+		BadExample: `p := unsafe.StringData(s)
+C.set_name(&p) // panic: Go pointer to unpinned Go pointer
+cs := C.CString(s)
+C.use_name(cs) // leaks C heap memory without C.free`,
+		GoodExample: `cs := C.CString(s)
+defer C.free(unsafe.Pointer(cs))
+C.use_name(cs)`,
+		MinimalFix: "Allocate C-owned buffers with `C.CString`/`C.CBytes` paired with `defer C.free(unsafe.Pointer(...))`, or pin Go pointers with `var pinner runtime.Pinner; defer pinner.Unpin(); pinner.Pin(...)` before passing pointers into CGO.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL031",
+		Title:           "Swallowed Error or Silent Failure Path",
+		Category:        "correctness",
+		DefaultSeverity: "warning",
+		CWE:             "CWE-252",
+		Summary:         "Flags ignored error-returning calls (bare calls or `_ = fn()`), empty `if err != nil {}` blocks, and silent failure swallowing in `if _, err := ...; err == nil` branches.",
+		RootCause:       "Discarding returned errors hides I/O failures, corrupted state, and security check failures until they cascade into silent data loss or crashes far from the failure site.",
+		ProofTrace:      "Error-handling prover (`pkg/errcheck`) inspected expression statements, blank assignments, and error-check branches using Go AST and optional type information to identify unchecked `error` results and empty error handlers.",
+		BadExample: `os.WriteFile(path, data, 0o600)
+if err := f.Close(); err != nil {
+}`,
+		GoodExample: `if err := os.WriteFile(path, data, 0o600); err != nil {
+	return fmt.Errorf("write %s: %w", path, err)
+}
+if err := f.Close(); err != nil {
+	return fmt.Errorf("close file: %w", err)
+}`,
+		MinimalFix: "Check every returned error and either wrap and return it (`fmt.Errorf(\"...: %w\", err)`), log and recover explicitly, or handle the failure path.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL032",
+		Title:           "Project Hard-Rules Policy Violation (syubil.rules.json)",
+		Category:        "policy",
+		DefaultSeverity: "error",
+		Summary:         "Enforces project-wide hard architectural and code rules declared in `syubil.rules.json`: scoped `import_rules` (`allow_only`/`forbid`), AST-verified `forbid_calls`, regex `forbid_patterns`, `file_rules` (max lines, function lines, headers, exported contracts), and `layer_dag`.",
+		RootCause:       "Ad-hoc conventions in prose documentation drift quickly; declarative `syubil.rules.json` rules make architectural boundaries, banned calls, and hygiene invariants mechanically unbreakable across local commits and CI.",
+		ProofTrace:      "Hard-rules policy engine (`pkg/policy`) loaded and validated `syubil.rules.json`, matched repository files against `scope_globs`/`file_globs` (excluding `except_globs`), and verified imports, AST call sites, regex patterns, file constraints, and layer DAG ordering.",
+		BadExample: `// internal/ui/view.go violates syubil.rules.json import_rules
+import "github.com/acme/ui/internal/rawgpu" // forbidden outside facade`,
+		GoodExample: `// internal/ui/view.go imports only the allowed facade package
+import "github.com/acme/ui/facade"`,
+		MinimalFix: "Update the offending file to satisfy the rule declared in `syubil.rules.json`, or run `syubil policy validate` to inspect the active policy.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL033",
+		Title:           "Nil-Interface Trap, Nil-Map Write, or Guaranteed Nil Panic",
+		Category:        "safety",
+		DefaultSeverity: "error",
+		CWE:             "CWE-476",
+		Summary:         "Flags Go's typed-nil interface trap (`var err *MyErr = nil; return err` from an `error`-returning function), pointer dereferences after `if x == nil` without exit, writes to uninitialized `nil` maps, and passing `nil` as `context.Context`.",
+		RootCause:       "Returning a typed nil pointer as an interface produces a non-nil interface value (`err != nil` is true!), while writing to a nil map or dereferencing a checked nil pointer panics unconditionally at runtime.",
+		ProofTrace:      "Nil-flow prover (`pkg/nilflow`) tracked typed-nil pointer variables returned into interface signatures, control-flow paths after `if x == nil` checks lacking termination, unallocated `var m map[K]V` writes, and literal `nil` context arguments.",
+		BadExample: `func run() error {
+	var err *MyError
+	return err // non-nil error interface wrapping (*MyError)(nil)
+}`,
+		GoodExample: `func run() error {
+	var err *MyError
+	if err == nil {
+		return nil
+	}
+	return err
+}`,
+		MinimalFix: "Return untyped `nil` explicitly on success, terminate (`return`/`continue`/`break`) after handling `x == nil`, initialize maps with `make(...)`, and pass `context.Background()` or `context.TODO()` instead of `nil`.",
+	})
+
+	register(RuleDoc{
+		ID:              "SYUBIL034",
+		Title:           "Shadowed Error, Unkeyed External Literal, or Range Mutation",
+		Category:        "correctness",
+		DefaultSeverity: "warning",
+		CWE:             "CWE-705",
+		Summary:         "Flags shadowed `err` variables that hide an outer returned `err`, unkeyed external struct composite literals (`pkg.T{a, b}`), and hazardous range-loop slice/map mutations.",
+		RootCause:       "Shadowed `err` causes functions to silently return `nil` on failure, unkeyed external literals break silently on struct field reordering, and mutating a collection while ranging over it causes skipped or duplicated elements.",
+		ProofTrace:      "Structural safety prover (`pkg/structcheck`) analyzed lexical scopes for shadowed `err` bindings, external composite literals without keyed fields, and range-loop collection mutations.",
+		BadExample: `func load() (err error) {
+	if ready {
+		v, err := parse() // shadows outer err!
+		_ = v
+	}
+	return err // returns nil even if parse() failed
+}`,
+		GoodExample: `func load() (err error) {
+	if ready {
+		var v int
+		v, err = parse()
+		_ = v
+	}
+	return err
+}`,
+		MinimalFix: "Avoid shadowing `err` with `:=` in nested blocks, use keyed fields for external struct literals, and avoid mutating a slice/map while ranging over it.",
 	})
 }

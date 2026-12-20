@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -12,11 +11,7 @@ import (
 )
 
 var (
-	reAWSKey  = regexp.MustCompile(`^AKIA[0-9A-Z]{16}$`)
-	reGHKey   = regexp.MustCompile(`^(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}$|^github_pat_[A-Za-z0-9_]{20,}$`)
-	reJWT     = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$`)
-	reBearer  = regexp.MustCompile(`^Bearer\s+[A-Za-z0-9._~+/=-]{20,}$`)
-	weakPkgs  = map[string]string{
+	weakPkgs = map[string]string{
 		"crypto/md5":  "MD5 is cryptographically broken; use crypto/sha256 or crypto/sha512 (or blake2b).",
 		"crypto/sha1": "SHA-1 is vulnerable to collision attacks; use crypto/sha256 or crypto/sha512.",
 		"crypto/rc4":  "RC4 is cryptographically broken; use AES-GCM (crypto/aes + crypto/cipher) or ChaCha20-Poly1305.",
@@ -69,18 +64,7 @@ func checkFileCrypto(fset *token.FileSet, pkgName string, f *ast.File, imports i
 func checkGenDeclSecretsAndTLS(fset *token.FileSet, pkgName string, gd *ast.GenDecl, imports importMap) []report.Finding {
 	var out []report.Finding
 	ast.Inspect(gd, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.BasicLit:
-			if x.Kind == token.STRING {
-				if kind, msg := detectHardcodedSecretLit(x); kind != "" {
-					out = append(out, makeFinding(
-						fset, "hardcoded_secret", pkgName, "", x.Pos(), report.SeverityError,
-						msg,
-						"Load secrets and private keys from environment variables, a secret manager, or encrypted runtime vaults instead of source literals.",
-					))
-				}
-			}
-		case *ast.CompositeLit:
+		if x, ok := n.(*ast.CompositeLit); ok {
 			out = append(out, checkTLSConfigLit(fset, pkgName, "", x, imports)...)
 		}
 		return true
@@ -102,17 +86,6 @@ func checkFuncCrypto(fset *token.FileSet, pkgName, fnName string, fd *ast.FuncDe
 			return false
 		}
 		switch x := n.(type) {
-		case *ast.BasicLit:
-			if x.Kind == token.STRING {
-				if kind, msg := detectHardcodedSecretLit(x); kind != "" {
-					out = append(out, makeFinding(
-						fset, "hardcoded_secret", pkgName, fnName, x.Pos(), report.SeverityError,
-						msg,
-						"Load secrets and private keys from environment variables, a secret manager, or encrypted runtime vaults.",
-					))
-				}
-			}
-
 		case *ast.CompositeLit:
 			out = append(out, checkTLSConfigLit(fset, pkgName, fnName, x, imports)...)
 
@@ -258,36 +231,6 @@ func checkTLSConfigLit(fset *token.FileSet, pkgName, fnName string, cl *ast.Comp
 		}
 	}
 	return out
-}
-
-func detectHardcodedSecretLit(bl *ast.BasicLit) (string, string) {
-	val, err := strconv.Unquote(bl.Value)
-	if err != nil || len(val) < 16 {
-		return "", ""
-	}
-	if strings.Contains(val, "-----BEGIN ") && strings.Contains(val, "PRIVATE KEY-----") {
-		return "pem", "hardcoded private key PEM block detected in source literal"
-	}
-	trimmed := strings.TrimSpace(val)
-	if reAWSKey.MatchString(trimmed) {
-		return "aws", "hardcoded AWS access key ID detected in source literal"
-	}
-	if reGHKey.MatchString(trimmed) {
-		return "github", "hardcoded GitHub personal access token detected in source literal"
-	}
-	if reJWT.MatchString(trimmed) {
-		return "jwt", "hardcoded JWT token detected in source literal"
-	}
-	if reBearer.MatchString(trimmed) && !looksLikePlaceholder(trimmed) {
-		return "bearer", "hardcoded Bearer authorization token detected in source literal"
-	}
-	return "", ""
-}
-
-func looksLikePlaceholder(s string) bool {
-	low := strings.ToLower(s)
-	return strings.Contains(low, "example") || strings.Contains(low, "placeholder") ||
-		strings.Contains(low, "your_") || strings.Contains(low, "xxxx") || strings.Contains(low, "dummy")
 }
 
 func isSecuritySensitiveName(name string) bool {

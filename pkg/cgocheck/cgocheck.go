@@ -1,10 +1,13 @@
-// Package bullshit implements high-signal, near-zero-false-positive static
-// provers (SYUBIL006-SYUBIL011) catching Go bugs that routinely escape go vet
-// and unit tests: resource/goroutine leaks, unsafe slice & backing-array
-// aliasing, flaky wall-clock tests, integer-overflow allocations & zip-bombs,
-// panic-prone type assertions/nil maps/writable-file closes, and //syubil:no_alloc
-// violations.
-package bullshit
+// SPDX-License-Identifier: Apache-2.0
+
+// Package cgocheck implements SYUBIL030, a CGO and FFI pointer-pinning and
+// memory-leak prover for Go. It detects:
+//   - unpinned Go-pointer-to-Go-pointer arguments passed into C.* calls
+//     (e.g. p := unsafe.StringData(s); C.fn(&p) without runtime.Pinner),
+//   - C.CString / C.CBytes / C.malloc allocations without a matching C.free,
+//   - runtime.Pinner.Pin calls without a matching defer pinner.Unpin(), and
+//   - invalid unsafe.Pointer(uintptr(...)) conversions from stored uintptr values.
+package cgocheck
 
 import (
 	"fmt"
@@ -13,35 +16,27 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
 
 const (
-	RuleResourceLeak   = "SYUBIL006"
-	RuleUnsafeAliasing = "SYUBIL007"
-	RuleFlakyClockTest = "SYUBIL008"
-	RuleAllocOverflow  = "SYUBIL009"
-	RulePanicProne     = "SYUBIL010"
-	RuleNoAlloc        = "SYUBIL011"
+	// RuleCGOPin is the canonical Syubil rule ID for CGO & FFI pointer-pinning,
+	// leak, and unsafe.Pointer/uintptr conversion hazards.
+	RuleCGOPin = "SYUBIL030"
 )
 
-// AllRuleIDs returns all rule IDs implemented by pkg/bullshit in canonical order.
+// AllRuleIDs returns all rule IDs implemented by pkg/cgocheck in canonical order.
 func AllRuleIDs() []string {
-	return []string{
-		RuleResourceLeak,
-		RuleUnsafeAliasing,
-		RuleFlakyClockTest,
-		RuleAllocOverflow,
-		RulePanicProne,
-		RuleNoAlloc,
-	}
+	return []string{RuleCGOPin}
 }
 
-// Options configures which SYUBIL006..SYUBIL011 rules run.
+// Options configures which cgocheck rules run.
 type Options struct {
 	// Enabled maps rule ID -> enabled. If nil, all rules are enabled.
 	// If non-nil, rules absent from the map default to true unless explicitly false.
@@ -76,35 +71,35 @@ func CheckSources(pkgName string, files map[string]string, opts Options) ([]repo
 	for _, name := range names {
 		f, err := parser.ParseFile(fset, name, files[name], parser.ParseComments)
 		if err != nil {
-			return nil, fmt.Errorf("bullshit: parse %s: %w", name, err)
+			return nil, fmt.Errorf("cgocheck: parse %s: %w", name, err)
 		}
 		parsed = append(parsed, f)
 	}
 	return CheckFiles(fset, pkgName, parsed, opts), nil
 }
 
-// CheckDir recursively analyzes all Go files under dir (including *_test.go for SYUBIL008).
+// CheckDir recursively analyzes all Go files under dir.
 func CheckDir(dir string, opts Options) ([]report.Finding, error) {
 	pkgDirs := make(map[string][]string)
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
 			base := d.Name()
-			if base == ".git" || base == "vendor" || base == "node_modules" || base == "testdata" || (strings.HasPrefix(base, ".") && path != dir) {
+			if base == ".git" || base == "vendor" || base == "node_modules" || base == "testdata" || (strings.HasPrefix(base, ".") && p != dir) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if strings.HasSuffix(d.Name(), ".go") {
-			parent := filepath.Dir(path)
-			pkgDirs[parent] = append(pkgDirs[parent], path)
+			parent := filepath.Dir(p)
+			pkgDirs[parent] = append(pkgDirs[parent], p)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("bullshit: walk %s: %w", dir, err)
+		return nil, fmt.Errorf("cgocheck: walk %s: %w", dir, err)
 	}
 
 	dirs := make([]string, 0, len(pkgDirs))
@@ -123,7 +118,7 @@ func CheckDir(dir string, opts Options) ([]report.Finding, error) {
 		for _, fp := range files {
 			src, err := os.ReadFile(fp)
 			if err != nil {
-				return nil, fmt.Errorf("bullshit: read %s: %w", fp, err)
+				return nil, fmt.Errorf("cgocheck: read %s: %w", fp, err)
 			}
 			f, err := parser.ParseFile(fset, fp, src, parser.ParseComments)
 			if err != nil {
@@ -145,46 +140,92 @@ func CheckDir(dir string, opts Options) ([]report.Finding, error) {
 
 // CheckFiles analyzes an already-parsed slice of AST files.
 func CheckFiles(fset *token.FileSet, pkgName string, files []*ast.File, opts Options) []report.Finding {
+	if !opts.RuleEnabled(RuleCGOPin) {
+		return nil
+	}
 	var out []report.Finding
 	for _, f := range files {
 		filePos := fset.Position(f.Pos())
-		isTestFile := strings.HasSuffix(filePos.Filename, "_test.go")
-
-		for _, decl := range f.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			fnName := formatFuncName(fd)
-			if isTestFile {
-				if opts.RuleEnabled(RuleFlakyClockTest) {
-					out = append(out, checkFlakyWallClock(fset, pkgName, fnName, fd)...)
-				}
-				if opts.RuleEnabled(RuleNoAlloc) && hasNoAllocDirective(fd) {
-					out = append(out, checkNoAlloc(fset, pkgName, fnName, fd)...)
-				}
-				continue
-			}
-
-			if opts.RuleEnabled(RuleResourceLeak) {
-				out = append(out, checkResourceLeaks(fset, pkgName, fnName, fd)...)
-			}
-			if opts.RuleEnabled(RuleUnsafeAliasing) {
-				out = append(out, checkUnsafeAndAliasing(fset, pkgName, fnName, fd)...)
-			}
-			if opts.RuleEnabled(RuleAllocOverflow) {
-				out = append(out, checkAllocAndZipBomb(fset, pkgName, fnName, fd)...)
-			}
-			if opts.RuleEnabled(RulePanicProne) {
-				out = append(out, checkPanicProne(fset, pkgName, fnName, fd)...)
-			}
-			if opts.RuleEnabled(RuleNoAlloc) && hasNoAllocDirective(fd) {
-				out = append(out, checkNoAlloc(fset, pkgName, fnName, fd)...)
-			}
+		if strings.HasSuffix(filePos.Filename, "_test.go") {
+			continue
 		}
+		imports := buildImportMap(f)
+		out = append(out, checkFileCGO(fset, pkgName, f, imports)...)
 	}
 	sortFindings(out)
 	return out
+}
+
+type importMap struct {
+	aliasToPath map[string]string
+	hasC        bool
+}
+
+func buildImportMap(f *ast.File) importMap {
+	im := importMap{aliasToPath: make(map[string]string, len(f.Imports))}
+	for _, spec := range f.Imports {
+		if spec.Path == nil {
+			continue
+		}
+		impPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		if impPath == "C" {
+			im.hasC = true
+			im.aliasToPath["C"] = "C"
+			continue
+		}
+		var alias string
+		if spec.Name != nil {
+			alias = spec.Name.Name
+			if alias == "_" || alias == "." {
+				continue
+			}
+		} else {
+			alias = defaultPkgName(impPath)
+		}
+		im.aliasToPath[alias] = impPath
+	}
+	return im
+}
+
+func defaultPkgName(impPath string) string {
+	base := path.Base(impPath)
+	if len(base) >= 2 && base[0] == 'v' && base[1] >= '0' && base[1] <= '9' {
+		parent := path.Dir(impPath)
+		if parent != "." && parent != "/" {
+			return path.Base(parent)
+		}
+	}
+	return base
+}
+
+func (im importMap) pkgPathOf(x ast.Expr) string {
+	id, ok := x.(*ast.Ident)
+	if !ok {
+		return ""
+	}
+	return im.aliasToPath[id.Name]
+}
+
+func (im importMap) isCCall(ce *ast.CallExpr) (string, bool) {
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return "", false
+	}
+	if im.pkgPathOf(sel.X) == "C" {
+		return sel.Sel.Name, true
+	}
+	return "", false
+}
+
+func (im importMap) matchCall(ce *ast.CallExpr, wantPath, wantFn string) bool {
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != wantFn {
+		return false
+	}
+	return im.pkgPathOf(sel.X) == wantPath
 }
 
 func formatFuncName(fd *ast.FuncDecl) string {
@@ -200,14 +241,14 @@ func formatFuncName(fd *ast.FuncDecl) string {
 	return fd.Name.Name
 }
 
-func makeFinding(fset *token.FileSet, ruleID, kind, pkgName, fnName string, pos token.Pos, sev report.Severity, msg, suggestion string) report.Finding {
+func makeFinding(fset *token.FileSet, kind, pkgName, fnName string, pos token.Pos, sev report.Severity, msg, suggestion string) report.Finding {
 	p := fset.Position(pos)
 	st := report.StatusFailed
 	if sev == report.SeverityWarning {
 		st = report.StatusWarning
 	}
 	return report.Finding{
-		RuleID:     ruleID,
+		RuleID:     RuleCGOPin,
 		Kind:       kind,
 		Status:     st,
 		Severity:   sev,
@@ -221,27 +262,6 @@ func makeFinding(fset *token.FileSet, ruleID, kind, pkgName, fnName string, pos 
 	}
 }
 
-func isSelectorCall(ce *ast.CallExpr, pkg, fn string) bool {
-	sel, ok := ce.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != fn {
-		return false
-	}
-	id, ok := sel.X.(*ast.Ident)
-	return ok && id.Name == pkg
-}
-
-func isIdentCall(ce *ast.CallExpr, name string) bool {
-	id, ok := ce.Fun.(*ast.Ident)
-	return ok && id.Name == name
-}
-
-func exprIdentName(e ast.Expr) string {
-	if id, ok := e.(*ast.Ident); ok {
-		return id.Name
-	}
-	return ""
-}
-
 func sortFindings(findings []report.Finding) {
 	sort.SliceStable(findings, func(i, j int) bool {
 		a, b := findings[i], findings[j]
@@ -251,8 +271,11 @@ func sortFindings(findings []report.Finding) {
 		if a.Line != b.Line {
 			return a.Line < b.Line
 		}
-		if a.RuleID != b.RuleID {
-			return a.RuleID < b.RuleID
+		if a.Col != b.Col {
+			return a.Col < b.Col
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
 		}
 		return a.Message < b.Message
 	})

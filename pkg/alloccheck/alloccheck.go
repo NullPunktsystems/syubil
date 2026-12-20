@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package alloccheck implements SYUBIL026, a hot-loop heap-escape and
+// Package alloccheck implements SYUBIL011, a hot-loop heap-escape and
+// //syubil:no_alloc / //syubil:zero_alloc static prover.
 // allocation-budget prover for Go. It detects avoidable heap allocations
 // inside for/range loops:
 //   - fmt.Sprintf / fmt.Errorf / fmt.Sprint* inside loops,
@@ -34,7 +35,7 @@ import (
 const (
 	// RuleHotLoopAlloc is the canonical Syubil rule ID for hot-loop allocation
 	// detection and //syubil:zero_alloc contract enforcement.
-	RuleHotLoopAlloc = "SYUBIL026"
+	RuleHotLoopAlloc = "SYUBIL011"
 )
 
 // AllRuleIDs returns all rule IDs implemented by pkg/alloccheck in canonical order.
@@ -175,7 +176,9 @@ func hasZeroAllocDirective(fd *ast.FuncDecl) bool {
 	}
 	for _, c := range fd.Doc.List {
 		text := strings.TrimSpace(strings.TrimPrefix(c.Text, "//"))
-		if text == "syubil:zero_alloc" || strings.HasPrefix(text, "syubil:zero_alloc ") || strings.HasPrefix(text, "syubil:zero_alloc\t") {
+		if text == "syubil:zero_alloc" || strings.HasPrefix(text, "syubil:zero_alloc ") || strings.HasPrefix(text, "syubil:zero_alloc\t") ||
+			text == "syubil:no_alloc" || strings.HasPrefix(text, "syubil:no_alloc ") || strings.HasPrefix(text, "syubil:no_alloc\t") ||
+			text == "prove:no_alloc" || strings.HasPrefix(text, "prove:no_alloc ") || strings.HasPrefix(text, "prove:no_alloc\t") {
 			return true
 		}
 	}

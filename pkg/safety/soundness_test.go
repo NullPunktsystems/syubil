@@ -1,8 +1,8 @@
-package bullshit
+package safety
 
 import "testing"
 
-func TestBullshitSoundnessIdioms(t *testing.T) {
+func TestSafetySoundnessIdioms(t *testing.T) {
 	t.Run("named_return_cancel_not_false_positive", func(t *testing.T) {
 		src := `package p
 import "context"

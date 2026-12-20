@@ -1,4 +1,4 @@
-// Package apiwatch implements SYUBIL028, a pure-Go AST exported-symbol
+// Package apiwatch implements SYUBIL026, a pure-Go AST exported-symbol
 // extractor and semantic-versioning breaking-change diff prover (syubil compat).
 package apiwatch
 
@@ -17,7 +17,7 @@ import (
 
 const (
 	// RuleAPIBreakingChange flags Go public API breaking changes between versions.
-	RuleAPIBreakingChange = "SYUBIL028"
+	RuleAPIBreakingChange = "SYUBIL026"
 
 	KindRemovedExport      = "REMOVED_EXPORT"
 	KindSignatureChanged   = "SIGNATURE_CHANGED"

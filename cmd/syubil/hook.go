@@ -11,6 +11,8 @@ import (
 
 	"github.com/NullPunktsystems/syubil/pkg/gitguard"
 	"github.com/NullPunktsystems/syubil/pkg/lineguard"
+	"github.com/NullPunktsystems/syubil/pkg/policy"
+	"github.com/NullPunktsystems/syubil/pkg/report"
 	"github.com/NullPunktsystems/syubil/pkg/secretscan"
 )
 
@@ -93,6 +95,40 @@ func runHookPreCommit(args []string) int {
 				fmt.Fprintf(os.Stderr, "FAIL %s:%d: [%s] %s\n", f.File, f.Line, f.RuleID, f.Message)
 			}
 			return 1
+		}
+	}
+
+	if cfg.RuleEnabled(policy.RulePolicy, "") {
+		pol, err := policy.LoadDir(*dir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "syubil hook pre-commit: policy: %v\n", err)
+			return 1
+		}
+		if pol != nil {
+			findings, err := policy.CheckDir(*dir, pol)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "syubil hook pre-commit: policy: %v\n", err)
+				return 2
+			}
+			stagedSet := make(map[string]bool, len(staged))
+			for _, sf := range staged {
+				stagedSet[sf] = true
+			}
+			var blocking []report.Finding
+			for _, f := range findings {
+				if f.Severity != report.SeverityError {
+					continue
+				}
+				if f.File == "" || stagedSet[f.File] {
+					blocking = append(blocking, f)
+				}
+			}
+			if len(blocking) > 0 {
+				for _, f := range blocking {
+					fmt.Fprintf(os.Stderr, "FAIL %s:%d: [%s] %s\n", f.File, f.Line, f.RuleID, f.Message)
+				}
+				return 1
+			}
 		}
 	}
 

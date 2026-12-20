@@ -235,13 +235,13 @@ func ReadID(cfg *Config) int {
 
 	register(RuleDoc{
 		ID:              "SYUBIL010",
-		Title:           "Panic-Prone Assertion, Nil-Map Write, or Unchecked Writable Close",
+		Title:           "Unchecked Type Assertion or Ignored Writable Close",
 		Category:        "safety",
 		DefaultSeverity: "warning",
 		CWE:             "CWE-755",
-		Summary:         "Unchecked single-value type assertion `v.(T)`, write to a potentially nil map, or ignored `Close()` error on a writable file.",
-		RootCause:       "Single-value type assertions panic on mismatch; writing to a nil map panics; ignoring `f.Close()` on a writable file silently loses buffered write/flush errors.",
-		ProofTrace:      "AST + type prover found single-result `TypeAssertExpr`, map index assignment without prior `make`, or `defer f.Close()` on a file opened for writing without error capture.",
+		Summary:         "Unchecked single-value type assertion `v.(T)` or ignored `Write`/`Close()` error on a writable file.",
+		RootCause:       "Single-value type assertions panic on mismatch; ignoring `f.Close()` on a writable file silently loses buffered write/flush errors.",
+		ProofTrace:      "Safety prover (`pkg/safety`) found single-result `TypeAssertExpr` or unchecked `Write`/`Close()` on a file opened for writing.",
 		BadExample: `func Handle(v any) string {
 	return v.(string)
 }`,
@@ -249,29 +249,29 @@ func ReadID(cfg *Config) int {
 	s, ok := v.(string)
 	return s, ok
 }`,
-		MinimalFix: "Use the two-value comma-ok form `s, ok := v.(T)`, initialize maps with `make`, and capture writable `Close()` errors.",
+		MinimalFix: "Use the two-value comma-ok form `s, ok := v.(T)` and explicitly check errors from writable file `Write`/`Close()` calls.",
 	})
 
 	register(RuleDoc{
 		ID:              "SYUBIL011",
-		Title:           "Static Zero-Allocation Contract Violation",
+		Title:           "Hot-Loop Heap Escape or Zero-Allocation Contract Violation",
 		Category:        "performance",
-		DefaultSeverity: "error",
+		DefaultSeverity: "warning",
 		CWE:             "CWE-400",
-		Summary:         "Function annotated with `//syubil:no_alloc` performs an operation that allocates on the heap.",
-		RootCause:       "Operations such as `make`, `new`, `append` beyond capacity, `fmt.Sprintf`, `string([]byte)`, or escaping closures violate zero-allocation hot-path guarantees.",
-		ProofTrace:      "Static allocation prover scanned the function body marked `//syubil:no_alloc` and located an allocating expression or call.",
-		BadExample: `//syubil:no_alloc
+		Summary:         "Avoidable heap allocation inside a loop (`fmt.Sprintf`, `string([]byte)`, un-preallocated slice growth, interface boxing) or `//syubil:no_alloc`/`//syubil:zero_alloc` violation.",
+		RootCause:       "Per-iteration heap allocations inside tight loops multiply GC pause pressure and violate zero-allocation hot-path guarantees.",
+		ProofTrace:      "Allocation prover (`pkg/alloccheck`) detected heap-escaping conversions, un-preallocated `append`, `make`/`new`, or boxing inside loops or `//syubil:no_alloc`/`//syubil:zero_alloc` functions.",
+		BadExample: `//syubil:zero_alloc
 func Tag(id int) string {
 	return fmt.Sprintf("id=%d", id)
 }`,
-		GoodExample: `//syubil:no_alloc
+		GoodExample: `//syubil:zero_alloc
 func AppendTag(dst []byte, id int64) []byte {
 	dst = append(dst, "id="...)
 	return strconv.AppendInt(dst, id, 10)
 }`,
-		MinimalFix:   "Write into a caller-provided scratch buffer using `strconv.Append*` or pre-allocated slices.",
-		ContractHint: "//syubil:no_alloc",
+		MinimalFix:   "Pre-allocate slices with `make([]T, 0, n)`, use `bytes.Equal` / `strconv.Append*`, and avoid interface boxing in hot loops.",
+		ContractHint: "//syubil:zero_alloc",
 	})
 
 	register(RuleDoc{
@@ -297,19 +297,19 @@ func AppendTag(dst []byte, id int64) []byte {
 
 	register(RuleDoc{
 		ID:              "SYUBIL013",
-		Title:           "Command, SQL, or HTML Injection",
+		Title:           "Command or HTML/Template Injection",
 		Category:        "security",
 		DefaultSeverity: "error",
 		CWE:             "CWE-78",
-		Summary:         "Untrusted or formatted string flows into `exec.Command(\"sh\", \"-c\", ...)`, SQL query concatenation, or `template.HTML`.",
-		RootCause:       "Interpolating user-controlled data into shell strings, SQL statements, or unescaped HTML allows arbitrary command execution, data exfiltration, or XSS.",
-		ProofTrace:      "Intraprocedural taint tracker (`pkg/taint`) traced tainted inputs or `fmt.Sprintf`/`+` concatenation directly into a sensitive sink without parameterization.",
-		BadExample: `func FindUser(db *sql.DB, name string) (*sql.Rows, error) {
-	return db.Query("SELECT * FROM users WHERE name = '" + name + "'")
+		Summary:         "Untrusted or formatted string flows into `exec.Command(\"sh\", \"-c\", ...)` or unescaped `template.HTML`.",
+		RootCause:       "Interpolating user-controlled data into shell strings or unescaped HTML allows arbitrary command execution or XSS.",
+		ProofTrace:      "Inter-procedural taint tracker (`pkg/security`, `pkg/taint`) traced tainted inputs or dynamic string formatting directly into command or HTML sinks without escaping.",
+		BadExample: `func Run(arg string) error {
+	return exec.Command("sh", "-c", "ls "+arg).Run()
 }`,
-		GoodExample: `func FindUser(db *sql.DB, name string) (*sql.Rows, error) {
-	return db.Query("SELECT * FROM users WHERE name = $1", name)
+		GoodExample: `func Run(arg string) error {
+	return exec.Command("ls", "--", arg).Run()
 }`,
-		MinimalFix: "Use parameterized SQL placeholders (`$1`/`?`), pass argv directly to `exec.Command` without a shell, and use `html/template` auto-escaping.",
+		MinimalFix: "Pass arguments directly to `exec.Command` without invoking a shell, and rely on `html/template` auto-escaping.",
 	})
 }

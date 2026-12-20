@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/NullPunktsystems/syubil/pkg/bullshit"
+	"github.com/NullPunktsystems/syubil/pkg/safety"
 	"github.com/NullPunktsystems/syubil/pkg/infer"
 	"github.com/NullPunktsystems/syubil/pkg/report"
 )
@@ -90,7 +90,7 @@ func DoWork(parent context.Context) {
 	_ = t.C
 }
 `
-		findings, err := bullshit.CheckSources("leaks", map[string]string{"leaks.go": src}, bullshit.Options{})
+		findings, err := safety.CheckSources("leaks", map[string]string{"leaks.go": src}, safety.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +109,7 @@ func DoWork(parent context.Context) {
 			t.Fatalf("expected defer t.Stop() in updated source:\n%s", updated)
 		}
 
-		after, err := bullshit.CheckSources("leaks", map[string]string{"leaks.go": updated}, bullshit.Options{})
+		after, err := safety.CheckSources("leaks", map[string]string{"leaks.go": updated}, safety.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +132,7 @@ func ReadBody(resp *http.Response) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 `
-		findings, err := bullshit.CheckSources("netx", map[string]string{"netx.go": src}, bullshit.Options{})
+		findings, err := safety.CheckSources("netx", map[string]string{"netx.go": src}, safety.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +148,7 @@ func ReadBody(resp *http.Response) ([]byte, error) {
 			t.Fatalf("expected io.LimitReader wrap in updated source:\n%s", updated)
 		}
 
-		after, err := bullshit.CheckSources("netx", map[string]string{"netx.go": updated}, bullshit.Options{})
+		after, err := safety.CheckSources("netx", map[string]string{"netx.go": updated}, safety.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}

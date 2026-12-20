@@ -20,6 +20,8 @@ import (
 	"github.com/NullPunktsystems/syubil/pkg/fuzzgen"
 	"github.com/NullPunktsystems/syubil/pkg/gitguard"
 	"github.com/NullPunktsystems/syubil/pkg/lineguard"
+	"github.com/NullPunktsystems/syubil/pkg/policy"
+	"github.com/NullPunktsystems/syubil/pkg/report"
 	"github.com/NullPunktsystems/syubil/pkg/secretscan"
 )
 
@@ -104,6 +106,10 @@ func runVerify(args []string) int {
 		{
 			name: "secretscan",
 			fn:   func() verifyStepResult { return runVerifySecretScan(absDir, cfg) },
+		},
+		{
+			name: "policy",
+			fn:   func() verifyStepResult { return runVerifyPolicy(absDir, cfg) },
 		},
 	}
 
@@ -236,7 +242,7 @@ func runVerifyGitGuard(dir string, cfg *config.Config, changedFiles []string, au
 func runVerifyLineGuard(dir string, cfg *config.Config) verifyStepResult {
 	start := time.Now()
 	if !cfg.RuleEnabled(lineguard.RuleMaxFileLines, "") {
-		return verifyStepResult{Name: "lineguard", Status: "SKIP", DurationMs: msSince(start), Summary: "SYUBIL032 disabled"}
+		return verifyStepResult{Name: "lineguard", Status: "SKIP", DurationMs: msSince(start), Summary: "SYUBIL029 disabled"}
 	}
 	findings, err := lineguard.AnalyzeDir(dir, lineguard.Options{Config: cfg.LineGuard})
 	if err != nil {
@@ -251,7 +257,7 @@ func runVerifyLineGuard(dir string, cfg *config.Config) verifyStepResult {
 			Name:       "lineguard",
 			Status:     "FAIL",
 			DurationMs: msSince(start),
-			Summary:    fmt.Sprintf("%d file(s) exceeded line limit (SYUBIL032)", len(findings)),
+			Summary:    fmt.Sprintf("%d file(s) exceeded line limit (SYUBIL029)", len(findings)),
 			Details:    strings.TrimSpace(details.String()),
 		}
 	}
@@ -259,14 +265,55 @@ func runVerifyLineGuard(dir string, cfg *config.Config) verifyStepResult {
 		Name:       "lineguard",
 		Status:     "PASS",
 		DurationMs: msSince(start),
-		Summary:    fmt.Sprintf("0 violations (max_lines=%d, SYUBIL032)", cfg.LineGuard.MaxLines),
+		Summary:    fmt.Sprintf("0 violations (max_lines=%d, SYUBIL029)", cfg.LineGuard.MaxLines),
+	}
+}
+
+func runVerifyPolicy(dir string, cfg *config.Config) verifyStepResult {
+	start := time.Now()
+	if !cfg.RuleEnabled(policy.RulePolicy, "") {
+		return verifyStepResult{Name: "policy", Status: "SKIP", DurationMs: msSince(start), Summary: "SYUBIL032 disabled"}
+	}
+	pol, err := policy.LoadDir(dir)
+	if err != nil {
+		return verifyStepResult{Name: "policy", Status: "FAIL", DurationMs: msSince(start), Summary: err.Error()}
+	}
+	if pol == nil {
+		return verifyStepResult{Name: "policy", Status: "PASS", DurationMs: msSince(start), Summary: "no syubil.rules.json (0 policy violations)"}
+	}
+	findings, err := policy.CheckDir(dir, pol)
+	if err != nil {
+		return verifyStepResult{Name: "policy", Status: "FAIL", DurationMs: msSince(start), Summary: err.Error()}
+	}
+	var errCount int
+	var details strings.Builder
+	for _, f := range findings {
+		if f.Severity == report.SeverityError {
+			errCount++
+		}
+		fmt.Fprintf(&details, "%s:%d: [%s] %s\n", f.File, f.Line, f.Kind, f.Message)
+	}
+	if errCount > 0 {
+		return verifyStepResult{
+			Name:       "policy",
+			Status:     "FAIL",
+			DurationMs: msSince(start),
+			Summary:    fmt.Sprintf("%d policy violation(s) (SYUBIL032)", errCount),
+			Details:    strings.TrimSpace(details.String()),
+		}
+	}
+	return verifyStepResult{
+		Name:       "policy",
+		Status:     "PASS",
+		DurationMs: msSince(start),
+		Summary:    fmt.Sprintf("syubil.rules.json clean (%d warning(s), SYUBIL032)", len(findings)),
 	}
 }
 
 func runVerifySecretScan(dir string, cfg *config.Config) verifyStepResult {
 	start := time.Now()
 	if !cfg.RuleEnabled(secretscan.RuleSecretLeak, "") {
-		return verifyStepResult{Name: "secretscan", Status: "SKIP", DurationMs: msSince(start), Summary: "SYUBIL033 disabled"}
+		return verifyStepResult{Name: "secretscan", Status: "SKIP", DurationMs: msSince(start), Summary: "SYUBIL016 disabled"}
 	}
 	findings, err := secretscan.AnalyzeDir(dir, secretscan.Options{Config: cfg.Secrets})
 	if err != nil {
@@ -281,7 +328,7 @@ func runVerifySecretScan(dir string, cfg *config.Config) verifyStepResult {
 			Name:       "secretscan",
 			Status:     "FAIL",
 			DurationMs: msSince(start),
-			Summary:    fmt.Sprintf("%d potential secret(s) found (SYUBIL033)", len(findings)),
+			Summary:    fmt.Sprintf("%d potential secret(s) found (SYUBIL016)", len(findings)),
 			Details:    strings.TrimSpace(details.String()),
 		}
 	}
@@ -289,7 +336,7 @@ func runVerifySecretScan(dir string, cfg *config.Config) verifyStepResult {
 		Name:       "secretscan",
 		Status:     "PASS",
 		DurationMs: msSince(start),
-		Summary:    "0 secrets found (SYUBIL033)",
+		Summary:    "0 secrets found (SYUBIL016)",
 	}
 }
 
