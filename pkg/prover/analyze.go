@@ -18,10 +18,11 @@ func (a *funcAnalyzer) analyzeFunc() FuncResult {
 	if a.fn.Body != nil {
 		out := a.walkBlock(st, a.fn.Body)
 		// Handle implicit fallthrough return on named-return functions.
-		if out.Reachable && len(a.fc.Ensures) > 0 && len(a.resultNames) == 0 {
-			// Void function with ensures: check at function exit.
+		if out.Reachable && (len(a.fc.Ensures) > 0 || len(a.fc.Invariants) > 0) && len(a.resultNames) == 0 {
+			// Void function with ensures/invariants: check at function exit.
 			a.checkPostconditions(a.fn.Body.Rbrace, out)
 		}
+		a.checkV010Directives()
 	}
 
 	return FuncResult{
@@ -92,10 +93,14 @@ func (a *funcAnalyzer) seedEntryState() *domain.State {
 		}
 	}
 
-	// Apply //syubil:requires preconditions.
+	// Apply //syubil:requires preconditions and //syubil:invariant assumptions.
 	for _, req := range a.fc.Requires {
 		AssumeContractExpr(st, req.Expr, true)
 		a.linearFacts = append(a.linearFacts, extractContractLinearConstraints(req.Expr)...)
+	}
+	for _, inv := range a.fc.Invariants {
+		AssumeContractExpr(st, inv.Expr, true)
+		a.linearFacts = append(a.linearFacts, extractContractLinearConstraints(inv.Expr)...)
 	}
 	return st
 }
@@ -712,6 +717,12 @@ func (a *funcAnalyzer) checkPostconditionsWithFacts(pos token.Pos, retSt *domain
 		a.checks++
 		if ok, reason, w := checkContractWithSMT(retSt, facts, ens.Expr); !ok {
 			a.addFinding(pos, "ensures", fmt.Sprintf("postcondition %s not proved: %s", ens.Expr, reason), w)
+		}
+	}
+	for _, inv := range a.fc.Invariants {
+		a.checks++
+		if ok, reason, w := checkContractWithSMT(retSt, facts, inv.Expr); !ok {
+			a.addFinding(pos, "invariant", fmt.Sprintf("invariant %s not preserved: %s", inv.Expr, reason), w)
 		}
 	}
 }

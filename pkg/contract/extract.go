@@ -71,6 +71,12 @@ func Extract(fset *token.FileSet, fn *ast.FuncDecl) (*FuncContract, []Diagnostic
 			fc.NoNil = true
 		case KindNoOverflow:
 			fc.NoOverflow = true
+		case KindPure:
+			fc.Pure = true
+		case KindNoPanic:
+			fc.NoPanic = true
+		case KindInvariant:
+			fc.Invariants = append(fc.Invariants, dir)
 		}
 	}
 

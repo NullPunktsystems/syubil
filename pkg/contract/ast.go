@@ -20,6 +20,9 @@ const (
 	KindNoOOB
 	KindNoNil
 	KindNoOverflow
+	KindPure
+	KindNoPanic
+	KindInvariant
 )
 
 // String returns the canonical directive name.
@@ -39,6 +42,12 @@ func (k DirectiveKind) String() string {
 		return "no_nil"
 	case KindNoOverflow:
 		return "no_overflow"
+	case KindPure:
+		return "pure"
+	case KindNoPanic:
+		return "no_panic"
+	case KindInvariant:
+		return "invariant"
 	default:
 		return "unknown"
 	}
@@ -70,6 +79,9 @@ type FuncContract struct {
 	NoOOB      bool
 	NoNil      bool
 	NoOverflow bool
+	Pure       bool
+	NoPanic    bool
+	Invariants []Directive
 	Directives []Directive
 }
 
@@ -189,13 +201,25 @@ type Expr interface {
 	String() string
 }
 
+func exprString(e Expr) string {
+	if e == nil {
+		return "<nil>"
+	}
+	return e.String()
+}
+
 // IdentExpr references a variable, parameter, or result name.
 type IdentExpr struct {
 	Name string
 }
 
-func (*IdentExpr) exprNode()        {}
-func (e *IdentExpr) String() string { return e.Name }
+func (*IdentExpr) exprNode() {}
+func (e *IdentExpr) String() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return e.Name
+}
 
 // SelectorExpr represents a field access such as p.X.
 type SelectorExpr struct {
@@ -203,8 +227,13 @@ type SelectorExpr struct {
 	Sel string
 }
 
-func (*SelectorExpr) exprNode()        {}
-func (e *SelectorExpr) String() string { return e.X.String() + "." + e.Sel }
+func (*SelectorExpr) exprNode() {}
+func (e *SelectorExpr) String() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return exprString(e.X) + "." + e.Sel
+}
 
 // NumberExpr represents a numeric literal (integer, float, NaN, or Inf).
 type NumberExpr struct {
@@ -214,8 +243,13 @@ type NumberExpr struct {
 	IsInt    bool
 }
 
-func (*NumberExpr) exprNode()        {}
-func (e *NumberExpr) String() string { return e.Raw }
+func (*NumberExpr) exprNode() {}
+func (e *NumberExpr) String() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return e.Raw
+}
 
 // BoolExpr represents true or false.
 type BoolExpr struct {
@@ -224,6 +258,9 @@ type BoolExpr struct {
 
 func (*BoolExpr) exprNode() {}
 func (e *BoolExpr) String() string {
+	if e == nil {
+		return "<nil>"
+	}
 	if e.Val {
 		return "true"
 	}
@@ -242,8 +279,13 @@ type UnaryExpr struct {
 	X  Expr
 }
 
-func (*UnaryExpr) exprNode()        {}
-func (e *UnaryExpr) String() string { return fmt.Sprintf("(%s%s)", e.Op, e.X) }
+func (*UnaryExpr) exprNode() {}
+func (e *UnaryExpr) String() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("(%s%s)", e.Op, exprString(e.X))
+}
 
 // BinaryExpr represents a binary logical, comparison, or arithmetic operation.
 type BinaryExpr struct {
@@ -254,7 +296,10 @@ type BinaryExpr struct {
 
 func (*BinaryExpr) exprNode() {}
 func (e *BinaryExpr) String() string {
-	return fmt.Sprintf("(%s %s %s)", e.Left, e.Op, e.Right)
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("(%s %s %s)", exprString(e.Left), e.Op, exprString(e.Right))
 }
 
 // CallExpr represents a built-in contract predicate or function call
@@ -266,9 +311,12 @@ type CallExpr struct {
 
 func (*CallExpr) exprNode() {}
 func (e *CallExpr) String() string {
+	if e == nil {
+		return "<nil>"
+	}
 	parts := make([]string, len(e.Args))
 	for i, a := range e.Args {
-		parts[i] = a.String()
+		parts[i] = exprString(a)
 	}
 	return fmt.Sprintf("%s(%s)", e.Name, strings.Join(parts, ", "))
 }
