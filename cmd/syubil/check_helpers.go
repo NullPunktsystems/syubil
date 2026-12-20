@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/NullPunktsystems/syubil/pkg/alloccheck"
@@ -60,6 +61,7 @@ func discoveredDirs(discovered []fastparse.PackageFileList) []string {
 	for i, d := range discovered {
 		dirs[i] = d.Dir
 	}
+	sort.Strings(dirs)
 	return dirs
 }
 

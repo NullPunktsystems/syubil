@@ -54,8 +54,8 @@ func captureRun(t *testing.T, args []string) (int, string, string) {
 
 func TestV010VersionAndExplain40Rules(t *testing.T) {
 	code, out, _ := captureRun(t, []string{"--version"})
-	if code != 0 || !strings.Contains(out, "0.10.0") {
-		t.Fatalf("--version: code=%d out=%q, want 0 and 0.10.0", code, out)
+	if code != 0 || !strings.Contains(out, "0.10.1") {
+		t.Fatalf("--version: code=%d out=%q, want 0 and 0.10.1", code, out)
 	}
 
 	code, out, stderr := captureRun(t, []string{"explain", "--list", "--json"})
@@ -527,5 +527,123 @@ func SelfAssign(x int) int {
 	}
 	if !has011 || !has037 {
 		t.Fatalf("expected both SYUBIL011 and SYUBIL037 on ./..., got has011=%v has037=%v findings=%+v", has011, has037, repAll.Findings)
+	}
+}
+
+func TestV0101DogfoodRegressions(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/v0101reg\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 1. [[arch.forbidden]] TOML support (like aperture/syubil.toml).
+	tomlCfg := `
+[arch]
+check_cycles = true
+forbid_replace = true
+
+[[arch.forbidden]]
+name = "ui-boundary"
+from = ["internal/ui/**"]
+import = ["internal/secret/**"]
+reason = "UI must not import secret internals"
+`
+	tomlPath := filepath.Join(dir, "syubil.toml")
+	if err := os.WriteFile(tomlPath, []byte(tomlCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Zero-FP regression cases: var filter *filter, os.Exit after Close,
+	//    err = fmt.Errorf inside else checked after if/else, untracked field write.
+	src := `package cleanreg
+
+import (
+	"fmt"
+	"os"
+)
+
+type filter struct{ id int }
+
+func NewFilter(id int) filter { return filter{id: id} }
+
+func CheckVarPtrDecl(items []filter) int {
+	var filter *filter
+	for i := range items {
+		if items[i].id == 1 {
+			filter = &items[i]
+			break
+		}
+	}
+	if filter == nil {
+		return 0
+	}
+	return filter.id
+}
+
+func CloseThenExit(p string, fail bool) {
+	f, err := os.Open(p)
+	if err != nil {
+		return
+	}
+	if fail {
+		_ = f.Close()
+		os.Exit(1)
+	}
+	_ = f.Close()
+}
+
+func ElseErrCheckedAfter(flag bool) error {
+	var err error
+	if flag {
+		err = fmt.Errorf("bad a")
+	} else {
+		err = fmt.Errorf("bad b")
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+type helperState struct {
+	val int
+}
+
+func makeHelper() helperState { return helperState{} }
+
+func UseHelper() int {
+	h := makeHelper()
+	h.val = 42
+	return h.val
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "clean.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bare unknown --set key must return an error, never panic on rawKey[:dot].
+	_, _, _, setErr := executeCheckInDir(dir, []string{"./..."}, checkFlags{
+		configPath:   tomlPath,
+		noCache:      true,
+		setOverrides: []string{"bareunknownkey=1"},
+	}, nil)
+	if setErr == nil {
+		t.Fatal("expected error for bare unknown --set key, got nil")
+	}
+
+	// Clean check with [[arch.forbidden]] config must parse cleanly and produce zero SYUBIL036..040 FPs.
+	rep, cfg, _, err := executeCheckInDir(dir, []string{"./..."}, checkFlags{
+		configPath: tomlPath,
+		noCache:    true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("executeCheckInDir with [[arch.forbidden]]: %v", err)
+	}
+	if len(cfg.Arch.Forbidden) != 1 || cfg.Arch.Forbidden[0].Name != "ui-boundary" {
+		t.Fatalf("expected 1 parsed [[arch.forbidden]] rule, got %+v", cfg.Arch.Forbidden)
+	}
+	for _, f := range rep.Findings {
+		if f.RuleID == "SYUBIL036" || f.RuleID == "SYUBIL037" || f.RuleID == "SYUBIL038" || f.RuleID == "SYUBIL040" {
+			t.Fatalf("unexpected false positive %s (%s) at line %d: %s", f.RuleID, f.Kind, f.Line, f.Message)
+		}
 	}
 }

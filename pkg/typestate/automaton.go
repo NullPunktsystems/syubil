@@ -70,6 +70,9 @@ func analyzeFuncTypestate(fset *token.FileSet, pkgName string, fn *ast.FuncDecl,
 				handleDefer(s, env, proto, emit)
 			case *ast.ExprStmt:
 				handleExprStmt(s, env, proto, emit)
+				if isTerminatingCallExpr(s.X) {
+					return env, true
+				}
 			case *ast.ReturnStmt:
 				// Any tracked resource returned directly escapes ownership to caller.
 				for _, res := range s.Results {
@@ -291,6 +294,16 @@ func handleCallStateTransition(ce *ast.CallExpr, env map[string]*trackedRes, pro
 	}
 
 	mname := sel.Sel.Name
+	// Re-acquiring a closed reusable protocol/lock (e.g. mu.Lock() after mu.Unlock(),
+	// or tx.Begin() after tx.End()) transitions the handle back to open.
+	if res.state == stateClosed {
+		if rels, ok := proto.pairedMethods[mname]; ok {
+			res.state = stateOpen
+			res.validReleases = rels
+			res.closedMethod = ""
+			return true
+		}
+	}
 	if res.validReleases[mname] || proto.allCleanupNames[mname] {
 		switch res.state {
 		case stateClosed:
@@ -527,4 +540,21 @@ func sortedSetKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func isTerminatingCallExpr(expr ast.Expr) bool {
+	ce, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	switch fn := ce.Fun.(type) {
+	case *ast.Ident:
+		return fn.Name == "panic"
+	case *ast.SelectorExpr:
+		switch fn.Sel.Name {
+		case "Exit", "Fatal", "Fatalf", "Fatalln", "FailNow", "Panic", "Panicf", "Panicln":
+			return true
+		}
+	}
+	return false
 }

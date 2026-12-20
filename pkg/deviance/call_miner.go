@@ -25,6 +25,7 @@ var ignoredReturnCallees = map[string]bool{
 	"fmt.Print": true, "fmt.Printf": true, "fmt.Println": true,
 	"fmt.Fprint": true, "fmt.Fprintf": true, "fmt.Fprintln": true,
 	"fmt.Sprint": true, "fmt.Sprintf": true, "fmt.Sprintln": true,
+	"fmt.Errorf": true, "errors.New": true,
 	"log.Print": true, "log.Printf": true, "log.Println": true,
 	"log.Fatal": true, "log.Fatalf": true, "log.Fatalln": true,
 	"strings.TrimSpace": true, "strings.ToLower": true, "strings.ToUpper": true,
@@ -43,7 +44,7 @@ func mineReturnChecks(pkgs []PackageInput, opts Options) []report.Finding {
 					continue
 				}
 				fnName := funcDisplayName(fn)
-				collectReturnChecksInBlock(p.Fset, p.PkgName, fnName, fn.Body.List, errSites, nilSites)
+				collectReturnChecksInBlock(p.Fset, p.PkgName, fnName, fn.Body.List, nil, errSites, nilSites)
 			}
 		}
 	}
@@ -144,9 +145,17 @@ func collectReturnChecksInBlock(
 	fset *token.FileSet,
 	pkgName, fnName string,
 	stmts []ast.Stmt,
+	enclosingTail []ast.Stmt,
 	errSites, nilSites map[string][]callCheckSite,
 ) {
 	for i, stmt := range stmts {
+		tail := stmts[i+1:]
+		nextEnclosing := tail
+		if len(enclosingTail) > 0 {
+			nextEnclosing = make([]ast.Stmt, 0, len(tail)+len(enclosingTail))
+			nextEnclosing = append(nextEnclosing, tail...)
+			nextEnclosing = append(nextEnclosing, enclosingTail...)
+		}
 		switch s := stmt.(type) {
 		case *ast.ExprStmt:
 			if ce, ok := s.X.(*ast.CallExpr); ok {
@@ -170,13 +179,19 @@ func collectReturnChecksInBlock(
 						if id.Name == "_" {
 							errSites[callee] = append(errSites[callee], callCheckSite{loc: loc, checked: false})
 						} else if len(s.Lhs) >= 2 || isErrVarName(id.Name) {
-							checked := isVarUsedOrCheckedInTail(id.Name, stmts[i+1:])
+							checked := isVarUsedOrCheckedInTail(id.Name, tail)
+							if !checked && s.Tok == token.ASSIGN && len(enclosingTail) > 0 {
+								checked = isVarUsedOrCheckedInTail(id.Name, enclosingTail)
+							}
 							errSites[callee] = append(errSites[callee], callCheckSite{loc: loc, checked: checked})
 						}
 					}
 					if len(s.Lhs) == 1 {
 						if id, ok := s.Lhs[0].(*ast.Ident); ok && id.Name != "_" && !isErrVarName(id.Name) {
-							state := classifyNilUseInTail(id.Name, stmts[i+1:])
+							state := classifyNilUseInTail(id.Name, tail)
+							if state == 0 && s.Tok == token.ASSIGN && len(enclosingTail) > 0 {
+								state = classifyNilUseInTail(id.Name, enclosingTail)
+							}
 							if state == 1 {
 								nilSites[callee] = append(nilSites[callee], callCheckSite{loc: loc, checked: true})
 							} else if state == -1 {
@@ -213,36 +228,36 @@ func collectReturnChecksInBlock(
 					}
 				}
 			}
-			collectReturnChecksInBlock(fset, pkgName, fnName, s.Body.List, errSites, nilSites)
+			collectReturnChecksInBlock(fset, pkgName, fnName, s.Body.List, nextEnclosing, errSites, nilSites)
 			if eb, ok := s.Else.(*ast.BlockStmt); ok {
-				collectReturnChecksInBlock(fset, pkgName, fnName, eb.List, errSites, nilSites)
+				collectReturnChecksInBlock(fset, pkgName, fnName, eb.List, nextEnclosing, errSites, nilSites)
 			} else if ei, ok := s.Else.(*ast.IfStmt); ok {
-				collectReturnChecksInBlock(fset, pkgName, fnName, []ast.Stmt{ei}, errSites, nilSites)
+				collectReturnChecksInBlock(fset, pkgName, fnName, []ast.Stmt{ei}, nextEnclosing, errSites, nilSites)
 			}
 		case *ast.ForStmt:
-			collectReturnChecksInBlock(fset, pkgName, fnName, s.Body.List, errSites, nilSites)
+			collectReturnChecksInBlock(fset, pkgName, fnName, s.Body.List, nextEnclosing, errSites, nilSites)
 		case *ast.RangeStmt:
-			collectReturnChecksInBlock(fset, pkgName, fnName, s.Body.List, errSites, nilSites)
+			collectReturnChecksInBlock(fset, pkgName, fnName, s.Body.List, nextEnclosing, errSites, nilSites)
 		case *ast.SwitchStmt:
 			for _, c := range s.Body.List {
 				if cc, ok := c.(*ast.CaseClause); ok {
-					collectReturnChecksInBlock(fset, pkgName, fnName, cc.Body, errSites, nilSites)
+					collectReturnChecksInBlock(fset, pkgName, fnName, cc.Body, nextEnclosing, errSites, nilSites)
 				}
 			}
 		case *ast.TypeSwitchStmt:
 			for _, c := range s.Body.List {
 				if cc, ok := c.(*ast.CaseClause); ok {
-					collectReturnChecksInBlock(fset, pkgName, fnName, cc.Body, errSites, nilSites)
+					collectReturnChecksInBlock(fset, pkgName, fnName, cc.Body, nextEnclosing, errSites, nilSites)
 				}
 			}
 		case *ast.SelectStmt:
 			for _, c := range s.Body.List {
 				if cc, ok := c.(*ast.CommClause); ok {
-					collectReturnChecksInBlock(fset, pkgName, fnName, cc.Body, errSites, nilSites)
+					collectReturnChecksInBlock(fset, pkgName, fnName, cc.Body, nextEnclosing, errSites, nilSites)
 				}
 			}
 		case *ast.BlockStmt:
-			collectReturnChecksInBlock(fset, pkgName, fnName, s.List, errSites, nilSites)
+			collectReturnChecksInBlock(fset, pkgName, fnName, s.List, nextEnclosing, errSites, nilSites)
 		}
 	}
 }

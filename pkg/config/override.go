@@ -169,6 +169,9 @@ func ApplySet(c *Config, expr string) error {
 
 	// Section.key (e.g. deviance.min_samples, prover.typed_mode, report.format).
 	dot := strings.IndexByte(rawKey, '.')
+	if dot <= 0 || dot >= len(rawKey)-1 {
+		return fmt.Errorf("--set %s: unknown key %q (expected key or section.key)", rawKey, rawKey)
+	}
 	section := rawKey[:dot]
 	key := rawKey[dot+1:]
 	val := formatSetValueForField(key, rawVal)

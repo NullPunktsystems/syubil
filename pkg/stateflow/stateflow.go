@@ -610,12 +610,101 @@ func collectLocalTypes(fn *ast.FuncDecl) (intVars map[string]bool, ptrVars map[s
 }
 
 func recordDirectPtrDerefs(stmt ast.Stmt, ptrVars map[string]bool, derefPos map[string]token.Pos) {
+	if stmt == nil {
+		return
+	}
+	// Do not walk into declarations' type expressions (e.g. `var filter *filter`
+	// has a *ast.StarExpr in ValueSpec.Type which is a type, not a dereference).
+	if ds, ok := stmt.(*ast.DeclStmt); ok {
+		if gd, ok := ds.Decl.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, val := range vs.Values {
+						recordDirectPtrDerefsInExpr(val, ptrVars, derefPos)
+					}
+				}
+			}
+		}
+		return
+	}
+	// If an IfStmt condition already guards a pointer against nil (e.g.
+	// `if c != nil && c.Store != nil`), skip recording guarded vars as unguarded derefs.
+	var nilGuardedInCond map[string]bool
+	if ifs, ok := stmt.(*ast.IfStmt); ok && ifs.Cond != nil {
+		nilGuardedInCond = extractNilGuardedVars(ifs.Cond)
+	}
 	ast.Inspect(stmt, func(n ast.Node) bool {
 		switch x := n.(type) {
-		case *ast.BlockStmt, *ast.FuncLit:
+		case *ast.BlockStmt, *ast.FuncLit,
+			*ast.TypeSpec, *ast.FuncType, *ast.ArrayType, *ast.MapType, *ast.ChanType,
+			*ast.StructType, *ast.InterfaceType:
+			return false
+		case *ast.ValueSpec:
+			for _, val := range x.Values {
+				recordDirectPtrDerefsInExpr(val, ptrVars, derefPos)
+			}
+			return false
+		case *ast.TypeAssertExpr:
+			recordDirectPtrDerefsInExpr(x.X, ptrVars, derefPos)
+			return false
+		case *ast.CompositeLit:
+			for _, elt := range x.Elts {
+				recordDirectPtrDerefsInExpr(elt, ptrVars, derefPos)
+			}
 			return false
 		case *ast.StarExpr:
-			if id, ok := x.X.(*ast.Ident); ok {
+			if id, ok := x.X.(*ast.Ident); ok && ptrVars[id.Name] && !nilGuardedInCond[id.Name] {
+				if _, exists := derefPos[id.Name]; !exists {
+					derefPos[id.Name] = x.Pos()
+				}
+			}
+		case *ast.SelectorExpr:
+			if id, ok := x.X.(*ast.Ident); ok && ptrVars[id.Name] && !nilGuardedInCond[id.Name] {
+				if _, exists := derefPos[id.Name]; !exists {
+					derefPos[id.Name] = x.Pos()
+				}
+			}
+		}
+		return true
+	})
+}
+
+func extractNilGuardedVars(cond ast.Expr) map[string]bool {
+	var guarded map[string]bool
+	ast.Inspect(cond, func(n ast.Node) bool {
+		if be, ok := n.(*ast.BinaryExpr); ok && (be.Op == token.NEQ || be.Op == token.EQL) {
+			if name, ok := extractDirectNilCheckVar(be); ok {
+				if guarded == nil {
+					guarded = make(map[string]bool)
+				}
+				guarded[name] = true
+			}
+		}
+		return true
+	})
+	return guarded
+}
+
+func recordDirectPtrDerefsInExpr(expr ast.Expr, ptrVars map[string]bool, derefPos map[string]token.Pos) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.BlockStmt, *ast.FuncLit,
+			*ast.FuncType, *ast.ArrayType, *ast.MapType, *ast.ChanType,
+			*ast.StructType, *ast.InterfaceType:
+			return false
+		case *ast.TypeAssertExpr:
+			recordDirectPtrDerefsInExpr(x.X, ptrVars, derefPos)
+			return false
+		case *ast.CompositeLit:
+			for _, elt := range x.Elts {
+				recordDirectPtrDerefsInExpr(elt, ptrVars, derefPos)
+			}
+			return false
+		case *ast.StarExpr:
+			if id, ok := x.X.(*ast.Ident); ok && ptrVars[id.Name] {
 				if _, exists := derefPos[id.Name]; !exists {
 					derefPos[id.Name] = x.Pos()
 				}

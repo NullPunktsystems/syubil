@@ -15,10 +15,13 @@ import (
 )
 
 type v07ParseState struct {
-	curLineOverride int
-	curSecretRule   int
-	curBinary       int
-	curExternalGate int
+	curLineOverride  int
+	curSecretRule    int
+	curBinary        int
+	curExternalGate  int
+	curArchForbidden int
+	curArchLayer     int
+	curArchIsolation int
 }
 
 func (s *v07ParseState) beginArrayTable(cfg *Config, name string) (string, bool) {
@@ -39,6 +42,18 @@ func (s *v07ParseState) beginArrayTable(cfg *Config, name string) (string, bool)
 		cfg.ExternalGates = append(cfg.ExternalGates, extgate.ExternalGate{})
 		s.curExternalGate = len(cfg.ExternalGates) - 1
 		return "gate.external", true
+	case "arch.forbidden":
+		cfg.Arch.Forbidden = append(cfg.Arch.Forbidden, archcheck.ForbiddenRule{})
+		s.curArchForbidden = len(cfg.Arch.Forbidden) - 1
+		return "arch.forbidden", true
+	case "arch.layer":
+		cfg.Arch.Layers = append(cfg.Arch.Layers, archcheck.Layer{})
+		s.curArchLayer = len(cfg.Arch.Layers) - 1
+		return "arch.layer", true
+	case "arch.isolation":
+		cfg.Arch.Isolation = append(cfg.Arch.Isolation, archcheck.IsolationRule{})
+		s.curArchIsolation = len(cfg.Arch.Isolation) - 1
+		return "arch.isolation", true
 	default:
 		return "", false
 	}
@@ -69,6 +84,21 @@ func applyV07SectionKey(cfg *Config, section string, st *v07ParseState, key, val
 		return true, applySecretsKey(&cfg.Secrets, key, val, lineNum)
 	case "arch":
 		return true, applyArchKey(&cfg.Arch, key, val, lineNum)
+	case "arch.forbidden":
+		if st.curArchForbidden < 0 || st.curArchForbidden >= len(cfg.Arch.Forbidden) {
+			return true, fmt.Errorf("line %d: key outside [[arch.forbidden]]", lineNum)
+		}
+		return true, applyArchForbiddenKey(&cfg.Arch.Forbidden[st.curArchForbidden], key, val, lineNum)
+	case "arch.layer":
+		if st.curArchLayer < 0 || st.curArchLayer >= len(cfg.Arch.Layers) {
+			return true, fmt.Errorf("line %d: key outside [[arch.layer]]", lineNum)
+		}
+		return true, applyArchLayerKey(&cfg.Arch.Layers[st.curArchLayer], key, val, lineNum)
+	case "arch.isolation":
+		if st.curArchIsolation < 0 || st.curArchIsolation >= len(cfg.Arch.Isolation) {
+			return true, fmt.Errorf("line %d: key outside [[arch.isolation]]", lineNum)
+		}
+		return true, applyArchIsolationKey(&cfg.Arch.Isolation[st.curArchIsolation], key, val, lineNum)
 	case "baseline":
 		return true, applyBaselineKey(cfg, key, val, lineNum)
 	case "secrets.rule":
@@ -293,6 +323,102 @@ func applyArchKey(a *archcheck.ArchRules, key, val string, lineNum int) error {
 		a.AllowedReplaces = arr
 	default:
 		return fmt.Errorf("line %d: unknown [arch] key %q", lineNum, key)
+	}
+	return nil
+}
+
+func applyArchForbiddenKey(r *archcheck.ForbiddenRule, key, val string, lineNum int) error {
+	switch key {
+	case "name":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.forbidden.name: %w", lineNum, err)
+		}
+		r.Name = s
+	case "from":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.forbidden.from: %w", lineNum, err)
+		}
+		r.From = arr
+	case "import":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.forbidden.import: %w", lineNum, err)
+		}
+		r.Import = arr
+	case "exceptions":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.forbidden.exceptions: %w", lineNum, err)
+		}
+		r.Exceptions = arr
+	case "reason":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.forbidden.reason: %w", lineNum, err)
+		}
+		r.Reason = s
+	default:
+		return fmt.Errorf("line %d: unknown [[arch.forbidden]] key %q", lineNum, key)
+	}
+	return nil
+}
+
+func applyArchLayerKey(l *archcheck.Layer, key, val string, lineNum int) error {
+	switch key {
+	case "name":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.layer.name: %w", lineNum, err)
+		}
+		l.Name = s
+	case "patterns":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.layer.patterns: %w", lineNum, err)
+		}
+		l.Patterns = arr
+	case "allow_layers":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.layer.allow_layers: %w", lineNum, err)
+		}
+		l.AllowLayers = arr
+	default:
+		return fmt.Errorf("line %d: unknown [[arch.layer]] key %q", lineNum, key)
+	}
+	return nil
+}
+
+func applyArchIsolationKey(iso *archcheck.IsolationRule, key, val string, lineNum int) error {
+	switch key {
+	case "name":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.isolation.name: %w", lineNum, err)
+		}
+		iso.Name = s
+	case "restricted_imports":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.isolation.restricted_imports: %w", lineNum, err)
+		}
+		iso.RestrictedImports = arr
+	case "allowed_importers":
+		arr, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.isolation.allowed_importers: %w", lineNum, err)
+		}
+		iso.AllowedImporters = arr
+	case "reason":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("line %d: arch.isolation.reason: %w", lineNum, err)
+		}
+		iso.Reason = s
+	default:
+		return fmt.Errorf("line %d: unknown [[arch.isolation]] key %q", lineNum, key)
 	}
 	return nil
 }

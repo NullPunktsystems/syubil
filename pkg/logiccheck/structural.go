@@ -379,12 +379,26 @@ func checkDeadStructFields(fset *token.FileSet, pkgName string, files []*ast.Fil
 	// Track composite literals, reads, writes, and address-of per struct field.
 	for _, f := range files {
 		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body == nil {
+					continue
+				}
+				varTypes := collectLocalStructVarTypes(d, structs)
+				trackStructUsageInBody(d.Body, varTypes, structs)
+			case *ast.GenDecl:
+				if d.Tok == token.VAR {
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						for _, val := range vs.Values {
+							trackCompositeLitsInExpr(val, structs)
+						}
+					}
+				}
 			}
-			varTypes := collectLocalStructVarTypes(fn, structs)
-			trackStructUsageInBody(fn.Body, varTypes, structs)
 		}
 	}
 
@@ -535,8 +549,23 @@ func trackStructUsageInBody(body *ast.BlockStmt, varTypes map[string]string, str
 		case *ast.AssignStmt:
 			for _, lhs := range x.Lhs {
 				if sel, ok := lhs.(*ast.SelectorExpr); ok {
+					matched := false
 					if id, ok := sel.X.(*ast.Ident); ok {
 						if su := structs[varTypes[id.Name]]; su != nil {
+							if fu := su.fields[sel.Sel.Name]; fu != nil {
+								fu.writes++
+								if x.Tok != token.ASSIGN && x.Tok != token.DEFINE {
+									fu.reads++
+								}
+								writeNodes[sel] = true
+								matched = true
+							}
+						}
+					}
+					if !matched {
+						// Conservative fallback for writes through untracked expressions
+						// (e.g., return values, nested selectors a.b.field = v, slice[i].field = v).
+						for _, su := range structs {
 							if fu := su.fields[sel.Sel.Name]; fu != nil {
 								fu.writes++
 								if x.Tok != token.ASSIGN && x.Tok != token.DEFINE {
@@ -550,8 +579,19 @@ func trackStructUsageInBody(body *ast.BlockStmt, varTypes map[string]string, str
 			}
 		case *ast.IncDecStmt:
 			if sel, ok := x.X.(*ast.SelectorExpr); ok {
+				matched := false
 				if id, ok := sel.X.(*ast.Ident); ok {
 					if su := structs[varTypes[id.Name]]; su != nil {
+						if fu := su.fields[sel.Sel.Name]; fu != nil {
+							fu.writes++
+							fu.reads++
+							writeNodes[sel] = true
+							matched = true
+						}
+					}
+				}
+				if !matched {
+					for _, su := range structs {
 						if fu := su.fields[sel.Sel.Name]; fu != nil {
 							fu.writes++
 							fu.reads++
@@ -615,6 +655,45 @@ func isZeroUsableFieldType(tn string) bool {
 		return true
 	}
 	return false
+}
+
+func trackCompositeLitsInExpr(expr ast.Expr, structs map[string]*structUsage) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		cl, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		if at, ok := cl.Type.(*ast.ArrayType); ok {
+			if su := structs[typeBaseName(at.Elt)]; su != nil {
+				su.instantiated = true
+				for _, elt := range cl.Elts {
+					if inner, ok := elt.(*ast.CompositeLit); ok {
+						recordCompositeLitElts(inner, su)
+					}
+				}
+			}
+		}
+		if mt, ok := cl.Type.(*ast.MapType); ok {
+			if su := structs[typeBaseName(mt.Value)]; su != nil {
+				su.instantiated = true
+				for _, elt := range cl.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if inner, ok := kv.Value.(*ast.CompositeLit); ok {
+							recordCompositeLitElts(inner, su)
+						}
+					}
+				}
+			}
+		}
+		if su := structs[typeBaseName(cl.Type)]; su != nil {
+			su.instantiated = true
+			recordCompositeLitElts(cl, su)
+		}
+		return true
+	})
 }
 
 func recordCompositeLitElts(cl *ast.CompositeLit, su *structUsage) {
